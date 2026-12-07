@@ -1,0 +1,738 @@
+use crate::cli_runner::{execute_cli_task, simulate_step_execution};
+use crate::db::HubDb;
+use crate::models::{ConnectionMode, HandoffPacket, TaskNode, TaskStatus};
+use crate::router::{classify_error_for_failover, select_candidate_accounts};
+use crate::sandbox::FileLeaseManager;
+use crate::webview_hub::{hibernate_account_webview, wake_isolated_webview};
+use chrono::Utc;
+use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Notify, Semaphore};
+
+#[derive(Clone)]
+pub struct PendingWebWatch {
+    pub run_id: String,
+    pub task_id: String,
+    pub step_key: String,
+    pub account_id: String,
+    pub workspace_dir: PathBuf,
+    pub since: SystemTime,
+}
+
+pub struct HubEngine {
+    pub db: Arc<HubDb>,
+    pub file_leases: FileLeaseManager,
+    pub worker_semaphore: Arc<Semaphore>,
+    pub max_parallel: usize,
+    pub active_cli_workers: Arc<AtomicUsize>,
+    pub scheduler_wakeup: Arc<Notify>,
+    pub active_web_watches: Arc<Mutex<HashMap<String, PendingWebWatch>>>,
+    _watcher_guard: Mutex<Option<RecommendedWatcher>>,
+    /// Mỗi phiên chỉ được có 1 vòng lập lịch, tránh chạy trùng 1 bước
+    active_drivers: Mutex<HashSet<String>>,
+}
+
+impl HubEngine {
+    pub fn new(db: Arc<HubDb>, max_parallel: usize) -> Arc<Self> {
+        let engine = Arc::new(Self {
+            db,
+            file_leases: FileLeaseManager::new(),
+            worker_semaphore: Arc::new(Semaphore::new(max_parallel)),
+            max_parallel,
+            active_cli_workers: Arc::new(AtomicUsize::new(0)),
+            scheduler_wakeup: Arc::new(Notify::new()),
+            active_web_watches: Arc::new(Mutex::new(HashMap::new())),
+            _watcher_guard: Mutex::new(None),
+            active_drivers: Mutex::new(HashSet::new()),
+        });
+        engine
+    }
+
+    /// Khởi động bộ theo dõi thư mục Tải xuống (Downloads) của Windows để tự động thu gom file nhạc/media từ Suno/Muse ngay khi tải xong.
+    pub fn start_downloads_watcher(self: &Arc<Self>, app: AppHandle) {
+        let Some(downloads_dir) = dirs::download_dir() else {
+            return;
+        };
+        if !downloads_dir.exists() {
+            return;
+        }
+
+        let eng_clone = Arc::clone(self);
+        let app_clone = app.clone();
+        let watcher_res = RecommendedWatcher::new(
+            move |res: Result<notify::Event, notify::Error>| {
+                if let Ok(event) = res {
+                    if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+                        for path in event.paths {
+                            eng_clone.try_capture_downloaded_file(&app_clone, &path);
+                        }
+                    }
+                }
+            },
+            Config::default(),
+        );
+
+        if let Ok(mut watcher) = watcher_res {
+            if watcher
+                .watch(&downloads_dir, RecursiveMode::NonRecursive)
+                .is_ok()
+            {
+                if let Ok(mut guard) = self._watcher_guard.lock() {
+                    *guard = Some(watcher);
+                }
+            }
+        }
+    }
+
+    fn try_capture_downloaded_file(&self, app: &AppHandle, path: &Path) {
+        if !path.is_file() {
+            return;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return;
+        };
+        let ext_lower = ext.to_lowercase();
+        // Bỏ qua các file đang tải dở của trình duyệt (.crdownload, .tmp, .part)
+        if matches!(ext_lower.as_str(), "crdownload" | "tmp" | "part") {
+            return;
+        }
+        if !matches!(
+            ext_lower.as_str(),
+            "mp3" | "wav" | "flac" | "m4a" | "ogg" | "mp4" | "zip"
+        ) {
+            return;
+        }
+        // Đảm bảo file có dung lượng > 0 byte
+        if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) == 0 {
+            return;
+        }
+
+        let active_watch = {
+            let mut map = match self.active_web_watches.lock() {
+                Ok(m) => m,
+                Err(_) => return,
+            };
+            let created = std::fs::metadata(path).and_then(|m| m.created()).ok();
+            let oldest = map
+                .iter()
+                .filter(|(_, w)| created.map_or(true, |c| c + Duration::from_secs(2) >= w.since))
+                .min_by_key(|(_, w)| w.since)
+                .map(|(k, _)| k.clone());
+            oldest.and_then(|k| map.remove(&k))
+        };
+
+        let Some(watch) = active_watch else {
+            return;
+        };
+
+        let orig_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("output.bin");
+        let media_dir = watch.workspace_dir.join("media");
+        let _ = std::fs::create_dir_all(&media_dir);
+        let dest_name = format!("{}_{}", watch.step_key, orig_name);
+        let dest_path = media_dir.join(&dest_name);
+
+        if std::fs::copy(path, &dest_path).is_ok() {
+            let rel_saved = format!("media/{dest_name}");
+            let _ = self.complete_web_step_internal(
+                app,
+                &watch.run_id,
+                &watch.task_id,
+                None,
+                Some(rel_saved),
+                true,
+            );
+        }
+    }
+
+    pub fn launch_run(
+        self: &Arc<Self>,
+        app: AppHandle,
+        run_id: String,
+        simulate_failover_demo: bool,
+    ) {
+        let is_new = self
+            .active_drivers
+            .lock()
+            .map(|mut set| set.insert(run_id.clone()))
+            .unwrap_or(false);
+        if !is_new {
+            return;
+        }
+        let eng = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            Arc::clone(&eng)
+                .drive_dag_loop(app, run_id.clone(), simulate_failover_demo)
+                .await;
+            if let Ok(mut set) = eng.active_drivers.lock() {
+                set.remove(&run_id);
+            }
+        });
+    }
+
+    async fn drive_dag_loop(
+        self: Arc<Self>,
+        app: AppHandle,
+        run_id: String,
+        mut simulate_failover_once: bool,
+    ) {
+        let mut in_flight: HashSet<String> = HashSet::new();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        loop {
+            let Some(run) = self.db.get_run(&run_id).ok().flatten() else {
+                break;
+            };
+            if run.status == "cancelled" {
+                break;
+            }
+
+            let all_finished = run
+                .tasks
+                .iter()
+                .all(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Failed));
+            if all_finished && in_flight.is_empty() {
+                let any_failed = run.tasks.iter().any(|t| t.status == TaskStatus::Failed);
+                let final_st = if any_failed { "failed" } else { "completed" };
+                let _ = self.db.update_run_status(&run_id, final_st);
+                let _ = app.emit("hub-state-changed", &run_id);
+                break;
+            }
+
+            let done_keys: HashSet<String> = run
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Done)
+                .map(|t| t.step_key.clone())
+                .collect();
+
+            let failed_keys: HashSet<String> = run
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Failed)
+                .map(|t| t.step_key.clone())
+                .collect();
+
+            // Hủy các bước phía sau nếu bước phụ thuộc bị lỗi hoàn toàn
+            for mut task in run.tasks.clone() {
+                if task.status == TaskStatus::Pending
+                    && task.depends_on.iter().any(|d| failed_keys.contains(d))
+                {
+                    task.status = TaskStatus::Failed;
+                    task.error_note = Some("Bỏ qua do bước phụ thuộc phía trước bị lỗi.".into());
+                    let _ = self.db.update_task(&task);
+                    let _ = app.emit("hub-state-changed", &run_id);
+                }
+            }
+
+            // Lọc các đầu việc đủ điều kiện chạy song song trong DAG
+            let ready_tasks: Vec<TaskNode> = run
+                .tasks
+                .iter()
+                .filter(|t| {
+                    t.status == TaskStatus::Pending
+                        && !in_flight.contains(&t.id)
+                        && t.depends_on.iter().all(|dep| done_keys.contains(dep))
+                })
+                .cloned()
+                .collect();
+
+            for task in ready_tasks {
+                in_flight.insert(task.id.clone());
+                let upstream_context = build_compact_upstream_handoff(&run.tasks, &task);
+                let trigger_demo_fail = if simulate_failover_once {
+                    simulate_failover_once = false;
+                    true
+                } else {
+                    false
+                };
+
+                let eng_worker = Arc::clone(&self);
+                let app_worker = app.clone();
+                let tx = done_tx.clone();
+                let goal = run.goal.clone();
+                let ws_dir = PathBuf::from(&run.workspace_dir);
+                let dry_run = run.dry_run;
+
+                tauri::async_runtime::spawn(async move {
+                    eng_worker
+                        .execute_single_node(
+                            &app_worker,
+                            task.clone(),
+                            &goal,
+                            &ws_dir,
+                            &upstream_context,
+                            dry_run,
+                            trigger_demo_fail,
+                        )
+                        .await;
+                    let _ = tx.send(task.id);
+                });
+            }
+
+            tokio::select! {
+                Some(finished_id) = done_rx.recv() => {
+                    in_flight.remove(&finished_id);
+                }
+                _ = self.scheduler_wakeup.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(800)) => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_single_node(
+        &self,
+        app: &AppHandle,
+        mut task: TaskNode,
+        goal: &str,
+        workspace_dir: &Path,
+        upstream_handoff: &HandoffPacket,
+        dry_run: bool,
+        mut simulate_fail_first_candidate: bool,
+    ) {
+        let _permit = match self.worker_semaphore.acquire().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+
+        let mut tried_ids = HashSet::new();
+        let mut previous_failed_label: Option<(String, String)> = None;
+
+        let full_prompt = if upstream_handoff.main_content.is_empty()
+            || task.prompt_payload.contains(HANDOFF_MARKER)
+        {
+            task.prompt_payload.clone()
+        } else {
+            format!(
+                "{}\n\n{HANDOFF_MARKER}\nTiêu đề gợi ý: {}\nStyle / Thẻ cấu hình: {}\nTóm tắt: {}\nNội dung chính:\n{}",
+                task.prompt_payload,
+                upstream_handoff.title_suggestion,
+                upstream_handoff.style_tags,
+                upstream_handoff.summary,
+                upstream_handoff.main_content
+            )
+        };
+        task.prompt_payload = full_prompt.clone();
+
+        loop {
+            if self.is_cancelled(&task.run_id) {
+                return;
+            }
+            let accounts = self.db.list_accounts().unwrap_or_default();
+            let now = Utc::now().timestamp();
+            let candidates = select_candidate_accounts(
+                &task.preferred_platforms,
+                &accounts,
+                now,
+                &tried_ids,
+                task.expects_download,
+            );
+
+            let Some(chosen) = candidates.into_iter().next() else {
+                task.status = TaskStatus::Failed;
+                task.error_note = Some(
+                    "Không còn tài khoản khả dụng nào trong chuỗi dự phòng (tất cả đang tắt hoặc đang chờ hồi lượt)."
+                        .into(),
+                );
+                let _ = self.db.update_task(&task);
+                let _ = app.emit("hub-state-changed", &task.run_id);
+                return;
+            };
+
+            if let Some((from_lbl, reason)) = previous_failed_label.take() {
+                if let Ok(ev) = self.db.record_failover(
+                    &task.run_id,
+                    &task.title,
+                    &from_lbl,
+                    &chosen.label,
+                    &reason,
+                ) {
+                    let _ = app.emit("hub-failover", &ev);
+                }
+            }
+
+            tried_ids.insert(chosen.id.clone());
+            task.assigned_account_id = Some(chosen.id.clone());
+            task.assigned_account_label = Some(chosen.label.clone());
+            task.assigned_mode = Some(chosen.mode);
+            task.error_note = None;
+
+            // Chế độ Diễn Tập (Dry-Run) xử lý mượt cho cả bước CLI và bước Suno/Muse để kiểm thử toàn luồng
+            if dry_run {
+                task.status = TaskStatus::Running;
+                let _ = self.db.update_task(&task);
+                let _ = app.emit("hub-state-changed", &task.run_id);
+
+                let fail_now = simulate_fail_first_candidate;
+                simulate_fail_first_candidate = false;
+
+                let simulated =
+                    simulate_step_execution(&task.step_key, goal, &chosen, fail_now).await;
+                match simulated {
+                    Ok(pkt) => {
+                        let file = task
+                            .target_file
+                            .clone()
+                            .unwrap_or_else(|| format!("{}-demo.md", task.step_key));
+                        let rel_file = format!("_dien-tap/{file}");
+                        self.save_step_result(app, task, workspace_dir, Some(rel_file), pkt)
+                            .await;
+                        return;
+                    }
+                    Err(err_msg) => {
+                        let decision = classify_error_for_failover(&err_msg);
+                        previous_failed_label = Some((
+                            chosen.label.clone(),
+                            format!("[Diễn tập] {}", decision.human_reason),
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            // Chế độ Thực Thi Thật
+            match chosen.mode {
+                ConnectionMode::Cli => {
+                    task.status = TaskStatus::Running;
+                    let _ = self.db.update_task(&task);
+                    let _ = app.emit("hub-state-changed", &task.run_id);
+
+                    self.active_cli_workers.fetch_add(1, Ordering::SeqCst);
+                    let cancelled = self.wait_until_cancelled(task.run_id.clone());
+                    let res =
+                        execute_cli_task(&chosen, workspace_dir, &full_prompt, cancelled).await;
+                    self.active_cli_workers.fetch_sub(1, Ordering::SeqCst);
+
+                    if self.is_cancelled(&task.run_id) {
+                        return;
+                    }
+
+                    match res {
+                        Ok(pkt) => {
+                            let rel_file = task.target_file.clone();
+                            self.save_step_result(app, task, workspace_dir, rel_file, pkt)
+                                .await;
+                            return;
+                        }
+                        Err(err_msg) => {
+                            let decision = classify_error_for_failover(&err_msg);
+                            let _ = self.db.set_account_cooldown(
+                                &chosen.id,
+                                decision.cooldown_secs,
+                                &decision.human_reason,
+                            );
+                            previous_failed_label =
+                                Some((chosen.label.clone(), decision.human_reason));
+                            continue;
+                        }
+                    }
+                }
+                ConnectionMode::WebIsolated => {
+                    // Lưu sẵn dữ liệu bàn giao từ bước trước vào task.handoff để hiển thị Thanh Dán Nhanh 1 Chạm!
+                    task.handoff = Some(upstream_handoff.clone());
+                    task.status = TaskStatus::WaitingWeb;
+                    let _ = self.db.update_task(&task);
+
+                    // Đánh thức đúng Ngăn WebView cô lập của tài khoản này!
+                    if let Err(e) = wake_isolated_webview(app, &chosen, Some(&task.title)) {
+                        task.error_note = Some(e);
+                        let _ = self.db.update_task(&task);
+                    }
+
+                    // Đăng ký theo dõi tự động bắt file tải xuống (ví dụ nhạc .mp3 từ Suno / Muse)
+                    // Chỉ bước chờ tải file mới được canh Downloads, tránh gom nhầm file cá nhân
+                    if task.expects_download {
+                        if let Ok(mut map) = self.active_web_watches.lock() {
+                            map.insert(
+                                task.id.clone(),
+                                PendingWebWatch {
+                                    run_id: task.run_id.clone(),
+                                    task_id: task.id.clone(),
+                                    step_key: task.step_key.clone(),
+                                    account_id: chosen.id.clone(),
+                                    workspace_dir: workspace_dir.to_path_buf(),
+                                    since: SystemTime::now(),
+                                },
+                            );
+                        }
+                    }
+
+                    let _ = app.emit("hub-state-changed", &task.run_id);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn is_cancelled(&self, run_id: &str) -> bool {
+        matches!(self.db.get_run(run_id), Ok(Some(run)) if run.status == "cancelled")
+    }
+
+    async fn wait_until_cancelled(&self, run_id: String) {
+        while !self.is_cancelled(&run_id) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Ghi file kết quả; ghi lỗi thì bước báo lỗi thay vì "hoàn thành" mà không có file.
+    async fn save_step_result(
+        &self,
+        app: &AppHandle,
+        mut task: TaskNode,
+        workspace_dir: &Path,
+        rel_file: Option<String>,
+        mut pkt: HandoffPacket,
+    ) {
+        task.status = TaskStatus::Done;
+        if let Some(rel) = rel_file {
+            match self
+                .file_leases
+                .write_guarded(workspace_dir, &rel, &pkt.main_content)
+                .await
+            {
+                Ok(saved) => {
+                    pkt.artifacts.push(rel);
+                    task.output_files.push(saved.to_string_lossy().to_string());
+                }
+                Err(e) => {
+                    task.status = TaskStatus::Failed;
+                    task.error_note = Some(format!("Không ghi được file kết quả: {e}"));
+                }
+            }
+        }
+        task.handoff = Some(pkt);
+        let _ = self.db.update_task(&task);
+        let _ = app.emit("hub-state-changed", &task.run_id);
+    }
+
+    /// Dừng phiên: đánh dấu hủy (CLI đang chạy tự bị diệt), bỏ canh file và đóng Ngăn Web.
+    pub fn cancel_run(&self, app: &AppHandle, run_id: &str) -> Result<(), String> {
+        self.db.update_run_status(run_id, "cancelled")?;
+        if let Ok(mut map) = self.active_web_watches.lock() {
+            map.retain(|_, w| w.run_id != run_id);
+        }
+        if let Some(run) = self.db.get_run(run_id)? {
+            for task in run.tasks {
+                if task.status == TaskStatus::WaitingWeb {
+                    if let Some(acc_id) = &task.assigned_account_id {
+                        hibernate_account_webview(app, acc_id);
+                    }
+                }
+            }
+        }
+        let _ = app.emit("hub-state-changed", run_id);
+        Ok(())
+    }
+
+    /// Sau khi mở lại app: bước đang chạy dở báo lỗi, bước chờ tải file được canh tiếp.
+    pub fn recover_interrupted_runs(self: &Arc<Self>, app: AppHandle) {
+        for run_id in self.db.running_run_ids().unwrap_or_default() {
+            let Ok(Some(run)) = self.db.get_run(&run_id) else {
+                continue;
+            };
+            let workspace_dir = PathBuf::from(&run.workspace_dir);
+            for mut task in run.tasks {
+                if task.status == TaskStatus::Running {
+                    task.status = TaskStatus::Failed;
+                    task.error_note = Some(
+                        "Phần mềm bị đóng khi bước này đang chạy. Hãy giao việc lại.".into(),
+                    );
+                    let _ = self.db.update_task(&task);
+                } else if task.status == TaskStatus::WaitingWeb && task.expects_download {
+                    if let Ok(mut map) = self.active_web_watches.lock() {
+                        map.insert(
+                            task.id.clone(),
+                            PendingWebWatch {
+                                run_id: run_id.clone(),
+                                task_id: task.id.clone(),
+                                step_key: task.step_key.clone(),
+                                account_id: task.assigned_account_id.clone().unwrap_or_default(),
+                                workspace_dir: workspace_dir.clone(),
+                                since: SystemTime::now(),
+                            },
+                        );
+                    }
+                }
+            }
+            self.launch_run(app.clone(), run_id, false);
+        }
+    }
+
+    /// Hoàn tất 1 bước Ngăn Web (tự động khi File Watcher bắt được file nhạc tải về, hoặc khi người dùng bấm Xác nhận trên Thanh Bàn Giao).
+    pub fn complete_web_step_internal(
+        &self,
+        app: &AppHandle,
+        run_id: &str,
+        task_id: &str,
+        notes_or_content: Option<String>,
+        captured_rel_file: Option<String>,
+        auto_hibernate: bool,
+    ) -> Result<(), String> {
+        let Some(run) = self.db.get_run(run_id)? else {
+            return Err("Không tìm thấy phiên chạy".into());
+        };
+        let Some(mut task) = run.tasks.into_iter().find(|t| t.id == task_id) else {
+            return Err("Không tìm thấy công việc".into());
+        };
+        if run.status != "running" || task.status != TaskStatus::WaitingWeb {
+            return Err("Bước này không còn chờ kết quả".into());
+        }
+        let has_text = notes_or_content
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        if !task.expects_download && !has_text {
+            return Err("Hãy dán kết quả từ Web vào ô trước khi hoàn tất bước này".into());
+        }
+        if let Ok(mut map) = self.active_web_watches.lock() {
+            map.remove(task_id);
+        }
+
+        let ws_dir = PathBuf::from(&run.workspace_dir);
+        let mut pkt = task.handoff.clone().unwrap_or_default();
+
+        if let Some(text) = notes_or_content {
+            if !text.trim().is_empty() {
+                pkt.main_content = text.clone();
+                pkt.summary = text.lines().next().unwrap_or("Hoàn tất trên Web").to_string();
+                if let Some(rel) = task.target_file.clone() {
+                    let target = crate::sandbox::resolve_jailed_path(&ws_dir, &rel)?;
+                    crate::sandbox::backup_if_exists(&target)?;
+                    std::fs::write(&target, text.as_bytes())
+                        .map_err(|e| format!("Không ghi được file kết quả: {e}"))?;
+                    task.output_files.push(target.to_string_lossy().to_string());
+                    pkt.artifacts.push(rel);
+                }
+            }
+        }
+
+        if let Some(rel_media) = captured_rel_file {
+            pkt.artifacts.push(rel_media.clone());
+            task.output_files
+                .push(ws_dir.join(&rel_media).to_string_lossy().to_string());
+        }
+
+        if auto_hibernate {
+            if let Some(acc_id) = &task.assigned_account_id {
+                hibernate_account_webview(app, acc_id);
+            }
+        }
+
+        task.handoff = Some(pkt);
+        task.status = TaskStatus::Done;
+        self.db.update_task(&task)?;
+
+        self.scheduler_wakeup.notify_waiters();
+        let _ = app.emit("hub-state-changed", run_id);
+        Ok(())
+    }
+
+    /// Khi người dùng thấy tài khoản trên Ngăn Web báo "Hết lượt dùng", bấm 1 nút để ngủ đông nick cũ và tự chuyển sang nick dự phòng kế tiếp!
+    pub fn report_web_account_exhausted_and_switch(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        run_id: &str,
+        task_id: &str,
+    ) -> Result<(), String> {
+        if let Ok(mut map) = self.active_web_watches.lock() {
+            map.remove(task_id);
+        }
+
+        let Some(run) = self.db.get_run(run_id)? else {
+            return Err("Không tìm thấy phiên chạy".into());
+        };
+        let Some(mut task) = run.tasks.into_iter().find(|t| t.id == task_id) else {
+            return Err("Không tìm thấy công việc".into());
+        };
+
+        let old_label = task
+            .assigned_account_label
+            .clone()
+            .unwrap_or_else(|| "Tài khoản Web trước".into());
+
+        if let Some(acc_id) = &task.assigned_account_id {
+            hibernate_account_webview(app, acc_id);
+            self.db.set_account_cooldown(
+                acc_id,
+                1800,
+                "Người dùng báo hết lượt trên giao diện Web (Tạm nghỉ 30 phút)",
+            )?;
+        }
+
+        // Chuyển task về Pending để bộ lập lịch DAG tự động chọn ngay tài khoản dự phòng kế tiếp!
+        let accounts = self.db.list_accounts()?;
+        let next_candidates = select_candidate_accounts(
+            &task.preferred_platforms,
+            &accounts,
+            Utc::now().timestamp(),
+            &HashSet::new(),
+            task.expects_download,
+        );
+
+        if let Some(next_acc) = next_candidates.first() {
+            let ev = self.db.record_failover(
+                run_id,
+                &task.title,
+                &old_label,
+                &next_acc.label,
+                "Báo hết lượt trên Ngăn Web -> Tự động đánh thức tài khoản dự phòng",
+            )?;
+            let _ = app.emit("hub-failover", &ev);
+        }
+
+        task.status = TaskStatus::Pending;
+        task.assigned_account_id = None;
+        task.assigned_account_label = None;
+        self.db.update_task(&task)?;
+
+        // Đảm bảo vòng lặp DAG chạy tiếp tục
+        self.launch_run(app.clone(), run_id.to_string(), false);
+        let _ = app.emit("hub-state-changed", run_id);
+        Ok(())
+    }
+}
+
+const HANDOFF_MARKER: &str = "--- DỮ LIỆU BÀN GIAO TÓM TẮT TỪ AI BƯỚC TRƯỚC ---";
+
+fn build_compact_upstream_handoff(all_tasks: &[TaskNode], current: &TaskNode) -> HandoffPacket {
+    if current.depends_on.is_empty() {
+        return HandoffPacket::default();
+    }
+
+    let mut summaries = Vec::new();
+    let mut contents = Vec::new();
+    let mut artifacts = Vec::new();
+    let mut latest_title = String::new();
+    let mut latest_style = String::new();
+
+    for dep_key in &current.depends_on {
+        if let Some(dep_task) = all_tasks.iter().find(|t| &t.step_key == dep_key) {
+            if let Some(h) = &dep_task.handoff {
+                if !h.title_suggestion.is_empty() {
+                    latest_title = h.title_suggestion.clone();
+                }
+                if !h.style_tags.is_empty() {
+                    latest_style = h.style_tags.clone();
+                }
+                summaries.push(format!("[{}] {}", dep_task.title, h.summary));
+                contents.push(h.main_content.clone());
+                artifacts.extend(h.artifacts.clone());
+            }
+        }
+    }
+
+    HandoffPacket {
+        summary: summaries.join(" | "),
+        title_suggestion: latest_title,
+        style_tags: latest_style,
+        main_content: contents.join("\n\n---\n\n"),
+        artifacts,
+    }
+}
