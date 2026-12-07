@@ -55,6 +55,14 @@ fn resolve_command_on_windows(cmd_name: &str) -> Option<String> {
     with_ext(&[".exe"]).or_else(|| with_ext(&[".cmd", ".bat"]))
 }
 
+fn missing_cli_message(platform: PlatformKind, cli: &str) -> String {
+    if platform == PlatformKind::Antigravity {
+        format!("Máy chưa có lệnh `{cli}`. Hãy cài Antigravity rồi mở lại phần mềm.")
+    } else {
+        format!("Máy chưa cài `{cli}`. Bấm 'Đổi sang Web' để đăng nhập, hoặc cài CLI rồi mở lại phần mềm.")
+    }
+}
+
 /// Mở cửa sổ PowerShell riêng biệt với thư mục cấu hình cô lập để người dùng đăng nhập 1 lần cho tài khoản CLI đó.
 pub fn open_isolated_cli_login_terminal(account: &AccountProfile) -> Result<(), String> {
     std::fs::create_dir_all(&account.profile_dir).map_err(|e| e.to_string())?;
@@ -68,6 +76,10 @@ pub fn open_isolated_cli_login_terminal(account: &AccountProfile) -> Result<(), 
         return Err("Nền tảng này sử dụng Ngăn Web Cô Lập, hãy bấm 'Mở Ngăn Web Đăng Nhập'.".into());
     }
 
+    // Kiểm tra trước khi mở cửa sổ, tránh báo "đã mở" trong khi lệnh không tồn tại
+    let resolved = resolve_command_on_windows(cli)
+        .ok_or_else(|| missing_cli_message(account.platform, cli))?;
+
     let script = format!(
         "$Host.UI.RawUI.WindowTitle = 'Đăng nhập cô lập: {}'; \
          $env:CLAUDE_CONFIG_DIR = '{}'; \
@@ -77,7 +89,7 @@ pub fn open_isolated_cli_login_terminal(account: &AccountProfile) -> Result<(), 
          Write-Host '=== HỒ SƠ CÔ LẬP: {} ===' -ForegroundColor Cyan; \
          Write-Host 'Thư mục lưu phiên đăng nhập riêng: {}' -ForegroundColor DarkGray; \
          Write-Host 'Đang khởi chạy lệnh `{}` để bạn đăng nhập tài khoản...' -ForegroundColor Green; \
-         {}",
+         & '{}'",
         account.label.replace('\'', ""),
         account.profile_dir,
         account.profile_dir,
@@ -86,7 +98,8 @@ pub fn open_isolated_cli_login_terminal(account: &AccountProfile) -> Result<(), 
         account.label.replace('\'', ""),
         account.profile_dir,
         cli,
-        cli
+        // Gọi đúng file .exe/.cmd: gõ tên trần, PowerShell chọn .ps1 và có thể bị chính sách chặn
+        resolved.replace('\'', "''")
     );
 
     std::process::Command::new("cmd.exe")
