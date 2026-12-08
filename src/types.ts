@@ -172,3 +172,15 @@ export const PLATFORM_META: Record<
     defaultUrl: "https://www.muse.ai",
   },
 };
+
+export interface Schedule {
+  id?: string;
+  goal: string;
+  workspace_dir: string;
+  preset_id: string;
+  dry_run: boolean;
+  next_run_at: number;
+  every_seconds: number;
+  runs_left: number;
+  last_note?: string | null;
+}

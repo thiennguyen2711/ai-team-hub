@@ -8,6 +8,7 @@ import type {
   FailoverEvent,
   NewAccountInput,
   ResourceSnapshot,
+  Schedule,
   WorkflowPreset,
   WorkflowRun,
 } from "./types";
@@ -98,6 +99,10 @@ export const api = {
       dryRun: params.dryRun,
       simulateFailover: params.simulateFailover,
     }),
+  getSchedules: () => callBackend<Schedule[]>("get_schedules"),
+  addSchedule: (schedule: Schedule) =>
+    callBackend<void>("add_schedule", { schedule }),
+  deleteSchedule: (id: string) => callBackend<void>("delete_schedule", { id }),
   getLatestRun: () => callBackend<WorkflowRun | null>("get_latest_run"),
   getRunById: (runId: string) =>
     callBackend<WorkflowRun | null>("get_run_by_id", { runId }),

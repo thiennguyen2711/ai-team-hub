@@ -8,6 +8,7 @@ import {
   type FailoverEvent,
   type PlatformKind,
   type ResourceSnapshot,
+  type Schedule,
   type StepTemplate,
   type TaskNode,
   type WorkflowPreset,
@@ -40,6 +41,11 @@ export function App() {
   const [dryRun, setDryRun] = useState<boolean>(true);
   const [simulateFailover, setSimulateFailover] = useState<boolean>(true);
   const [webNotes, setWebNotes] = useState<Record<string, string>>({});
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [scheduleKind, setScheduleKind] = useState<"once" | "hour" | "day">("once");
+  const [scheduleAt, setScheduleAt] = useState<string>("");
+  const [scheduleEvery, setScheduleEvery] = useState<number>(1);
+  const [scheduleRuns, setScheduleRuns] = useState<number>(3);
   const [inspectedTask, setInspectedTask] = useState<TaskNode | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -68,13 +74,15 @@ export function App() {
 
   const refreshAll = async () => {
     try {
-      const [accs, prs, latest, evs, snap] = await Promise.all([
+      const [accs, prs, latest, evs, snap, schs] = await Promise.all([
         api.getAccounts(),
         api.getPresets(),
         api.getLatestRun(),
         api.getFailoverEvents(),
         api.getResourceSnapshot(),
+        api.getSchedules(),
       ]);
+      setSchedules(schs);
       setAccounts(accs);
       setPresets(prs);
       if (latest) setCurrentRun(latest);
@@ -139,6 +147,32 @@ export function App() {
     }
   };
 
+  const handleAddSchedule = async () => {
+    const at = Math.floor(new Date(scheduleAt).getTime() / 1000);
+    if (!at) {
+      showToast("Chọn ngày giờ chạy lần đầu");
+      return;
+    }
+    const once = scheduleKind === "once";
+    try {
+      await api.addSchedule({
+        goal,
+        workspace_dir: workspaceDir,
+        preset_id: selectedPresetId,
+        dry_run: dryRun,
+        next_run_at: at,
+        every_seconds: once
+          ? 0
+          : scheduleEvery * (scheduleKind === "hour" ? 3600 : 86400),
+        runs_left: once ? 1 : scheduleRuns,
+      });
+      await refreshAll();
+      showToast("Đã hẹn lịch. Nhớ để máy bật và phần mềm mở tới giờ chạy.");
+    } catch (e) {
+      showToast(`Lỗi: ${String(e)}`);
+    }
+  };
+
   const copyText = async (label: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
@@ -154,7 +188,7 @@ export function App() {
       return;
     }
     try {
-      await api.addAccount({
+      const acc = await api.addAccount({
         label: newLabel,
         account_hint: newHint || "Hồ sơ cô lập độc lập",
         platform: newPlatform,
@@ -166,7 +200,13 @@ export function App() {
       setNewHint("");
       setNewUrl("");
       await refreshAll();
-      showToast("Đã tạo thẻ tài khoản cô lập mới!");
+      // Thẻ CLI mà máy thiếu lệnh: mở luôn cửa sổ cài + đăng nhập
+      const needsInstall =
+        acc.mode === "cli" &&
+        (await api.detectClis()).some((c) => c.platform === acc.platform && !c.installed);
+      showToast(
+        needsInstall ? await api.openAccountLogin(acc.id) : "Đã tạo thẻ tài khoản cô lập mới!"
+      );
     } catch (e) {
       showToast(`Lỗi: ${String(e)}`);
     }
@@ -446,6 +486,111 @@ export function App() {
                   </div>
                 </div>
               </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">⏰ Hẹn Lịch Chạy</h2>
+                <span style={{ fontSize: "12.5px", color: "#94a3b8" }}>
+                  Dùng đề bài, quy trình, thư mục ở khung trên. Máy phải bật và
+                  phần mềm đang mở.
+                </span>
+              </div>
+
+              <div class="row">
+                <select
+                  value={scheduleKind}
+                  onChange={(e) =>
+                    setScheduleKind(
+                      (e.target as HTMLSelectElement).value as
+                        | "once"
+                        | "hour"
+                        | "day"
+                    )
+                  }
+                >
+                  <option value="once">Đặt trước ngày giờ (1 lần)</option>
+                  <option value="hour">Định kỳ theo giờ</option>
+                  <option value="day">Định kỳ theo ngày</option>
+                </select>
+                <span>Bắt đầu</span>
+                <input
+                  type="datetime-local"
+                  value={scheduleAt}
+                  onInput={(e) =>
+                    setScheduleAt((e.target as HTMLInputElement).value)
+                  }
+                />
+                {scheduleKind !== "once" && (
+                  <>
+                    <span>mỗi</span>
+                    <input
+                      type="number"
+                      min={1}
+                      style={{ width: "76px" }}
+                      value={scheduleEvery}
+                      onInput={(e) =>
+                        setScheduleEvery(
+                          Number((e.target as HTMLInputElement).value) || 1
+                        )
+                      }
+                    />
+                    <span>{scheduleKind === "hour" ? "giờ" : "ngày"}, chạy</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      style={{ width: "84px" }}
+                      value={scheduleRuns}
+                      onInput={(e) =>
+                        setScheduleRuns(
+                          Number((e.target as HTMLInputElement).value) || 1
+                        )
+                      }
+                    />
+                    <span>lần</span>
+                  </>
+                )}
+                <button class="btn btn-primary" onClick={handleAddSchedule}>
+                  {dryRun ? "Hẹn lịch (diễn tập)" : "Hẹn lịch chạy thật"}
+                </button>
+              </div>
+
+              {schedules.map((s) => (
+                <div
+                  key={s.id}
+                  class="row"
+                  style={{
+                    justifyContent: "space-between",
+                    flexWrap: "nowrap",
+                    marginTop: "8px",
+                    fontSize: "13px",
+                  }}
+                >
+                  <span>
+                    <b>
+                      {s.runs_left > 0
+                        ? `${new Date(s.next_run_at * 1000).toLocaleString("vi-VN")} · còn ${s.runs_left} lần`
+                        : "Đã chạy hết"}
+                    </b>
+                    {" · "}
+                    {presets.find((p) => p.id === s.preset_id)?.name}
+                    {" · "}
+                    {s.goal}
+                    {s.dry_run ? " · diễn tập" : ""}
+                    {s.last_note ? ` — ${s.last_note}` : ""}
+                  </span>
+                  <button
+                    class="btn btn-sm btn-danger"
+                    onClick={async () => {
+                      await api.deleteSchedule(s.id!);
+                      await refreshAll();
+                    }}
+                  >
+                    Xoá
+                  </button>
+                </div>
+              ))}
             </section>
 
             {/* Thanh Bàn Giao Nhanh 1 Chạm khi có Ngăn Web (Suno / Muse / DeepSeek / Web) đang mở */}
