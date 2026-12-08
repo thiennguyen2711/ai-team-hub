@@ -27,8 +27,6 @@ pub fn select_candidate_accounts(
             .filter(|acc| {
                 acc.enabled
                     && acc.platform == *platform
-                    // Muse (Meta AI) chỉ trả chữ: quy trình cũ còn ghi nó ở bước tải file thì bỏ qua
-                    && !(expects_download && acc.platform == PlatformKind::Muse)
                     && !tried_ids.contains(&acc.id)
                     && acc.cooldown_until.map_or(true, |until| until <= now_epoch)
             })
@@ -42,13 +40,13 @@ pub fn select_candidate_accounts(
         }
     }
 
-    // Nếu không phải bước tạo nhạc đặc thù (Suno), cho phép lấy thêm các tài khoản văn bản/code khác làm phao cứu sinh cuối
+    // Nếu không phải bước tạo nhạc đặc thù (Suno/Muse), cho phép lấy thêm các tài khoản văn bản/code khác làm phao cứu sinh cuối
     if !expects_download {
         let mut rescue: Vec<&AccountProfile> = all_accounts
             .iter()
             .filter(|acc| {
                 acc.enabled
-                    && acc.platform != PlatformKind::Suno
+                    && !matches!(acc.platform, PlatformKind::Suno | PlatformKind::Muse)
                     && !tried_ids.contains(&acc.id)
                     && !seen_ids.contains(&acc.id)
                     && acc.cooldown_until.map_or(true, |until| until <= now_epoch)

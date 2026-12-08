@@ -98,13 +98,6 @@ impl HubDb {
         )
         .map_err(|e| e.to_string())?;
 
-        // Bản trước trỏ nhầm Muse sang muse.ai (trang lưu trữ video)
-        conn.execute(
-            "UPDATE accounts SET web_url = 'https://www.meta.ai' WHERE web_url = 'https://www.muse.ai'",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-
         let db = Self {
             conn: Mutex::new(conn),
             base_data_dir,
@@ -186,12 +179,12 @@ impl HubDb {
                     priority: 1,
                 },
                 NewAccountInput {
-                    label: "Muse — Meta AI (Web)".into(),
-                    account_hint: "Ngăn Cookie riêng biệt cho meta.ai".into(),
+                    label: "Muse — Phòng Sáng Tạo Media".into(),
+                    account_hint: "Ngăn Cookie riêng biệt cho Muse".into(),
                     platform: PlatformKind::Muse,
                     mode: ConnectionMode::WebIsolated,
                     cli_command: None,
-                    web_url: Some("https://www.meta.ai".into()),
+                    web_url: Some("https://www.muse.ai".into()),
                     priority: 1,
                 },
             ];
@@ -766,7 +759,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
         WorkflowPreset {
             id: "preset_music_media_7ai".into(),
             name: "1. Sản Xuất Nhạc & Dựng Web Phát Nhạc (Phối hợp 7 AI)".into(),
-            description: "ChatGPT/DeepSeek lên concept -> Claude/Gemini viết lời & Style -> Suno tạo nhạc (tự gom file .mp3) -> Antigravity dựng Web Player.".into(),
+            description: "ChatGPT/DeepSeek lên concept -> Claude/Gemini viết lời & Style -> Suno/Muse tạo nhạc (tự gom file .mp3) -> Antigravity dựng Web Player.".into(),
             steps: vec![
                 StepTemplate {
                     step_key: "concept".into(),
@@ -785,16 +778,16 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     role_name: "Nhạc sĩ & Phối khí Prompt".into(),
                     preferred_platforms: vec![PlatformKind::Claude, PlatformKind::Gemini, PlatformKind::ChatGpt],
                     depends_on: vec!["concept".into()],
-                    prompt_template: "Dựa trên concept trước đó cho '{{GOAL}}', hãy viết lời bài hát hoàn chỉnh có chia [Intro], [Verse], [Chorus], [Outro] và chuỗi thẻ Style of Music tiếng Anh chuẩn cho Suno. Xuất JSON: summary, title_suggestion, style_tags, main_content.".into(),
+                    prompt_template: "Dựa trên concept trước đó cho '{{GOAL}}', hãy viết lời bài hát hoàn chỉnh có chia [Intro], [Verse], [Chorus], [Outro] và chuỗi thẻ Style of Music tiếng Anh chuẩn cho Suno/Muse. Xuất JSON: summary, title_suggestion, style_tags, main_content.".into(),
                     target_file: Some("02-loi-bai-hat-va-style.md".into()),
                     expects_download: false,
                     main_account_id: None,
                 },
                 StepTemplate {
                     step_key: "suno_audio".into(),
-                    title: "Tạo Bản Nhạc Trên Suno Pro & Thu Gom File".into(),
+                    title: "Tạo Bản Nhạc Trên Suno Pro / Muse & Thu Gom File".into(),
                     role_name: "Nhà sản xuất Âm thanh".into(),
-                    preferred_platforms: vec![PlatformKind::Suno],
+                    preferred_platforms: vec![PlatformKind::Suno, PlatformKind::Muse],
                     depends_on: vec!["lyrics_style".into()],
                     prompt_template: "Sử dụng lời bài hát và Style tags từ bước trước để tạo và tải xuống file nhạc (.mp3 / .wav) cho '{{GOAL}}'.".into(),
                     target_file: None,
