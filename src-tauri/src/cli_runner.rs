@@ -36,7 +36,7 @@ fn resolve_command_on_windows(cmd_name: &str) -> Option<String> {
     where_exe(cmd_name, None).or_else(|| where_exe(cmd_name, Some(&registry_path()?)))
 }
 
-fn hidden_command(program: &str) -> std::process::Command {
+pub(crate) fn hidden_command(program: &str) -> std::process::Command {
     #[allow(unused_mut)]
     let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]
@@ -279,6 +279,15 @@ pub async fn execute_cli_task(
 
 /// Trích xuất JSON Handoff nếu AI trả về chuẩn JSON, hoặc tự động đóng gói văn bản thành HandoffPacket gọn gàng.
 pub fn parse_handoff_from_text(raw: &str) -> HandoffPacket {
+    let (body, summary) = crate::handoff::split_summary(raw);
+    let mut pkt = parse_handoff_body(body);
+    if !summary.is_empty() {
+        pkt.summary = summary;
+    }
+    pkt
+}
+
+fn parse_handoff_body(raw: &str) -> HandoffPacket {
     if let Some(start) = raw.find('{') {
         if let Some(end) = raw.rfind('}') {
             if end > start {

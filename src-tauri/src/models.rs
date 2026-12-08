@@ -33,7 +33,7 @@ impl PlatformKind {
             PlatformKind::Gemini => "https://gemini.google.com/app",
             PlatformKind::ChatGpt => "https://chatgpt.com",
             PlatformKind::DeepSeek => "https://chat.deepseek.com",
-            PlatformKind::Muse => "https://www.muse.ai",
+            PlatformKind::Muse => "https://www.meta.ai",
             PlatformKind::Suno => "https://suno.com/create",
         }
     }

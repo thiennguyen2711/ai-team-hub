@@ -1,5 +1,6 @@
 pub mod cli_runner;
 pub mod db;
+pub mod handoff;
 pub mod models;
 pub mod orchestrator;
 pub mod router;
@@ -301,6 +302,23 @@ fn switch_exhausted_web_account(
 }
 
 #[tauri::command]
+fn resume_run(app: AppHandle, state: State<'_, AppState>, run_id: String) -> Result<(), String> {
+    state.engine.resume_run(app, &run_id)
+}
+
+#[tauri::command]
+fn share_handoff_file(
+    state: State<'_, AppState>,
+    run_id: String,
+    task_id: String,
+    action: String,
+) -> Result<String, String> {
+    state
+        .engine
+        .share_handoff_file(&run_id, &task_id, &action)
+}
+
+#[tauri::command]
 fn get_failover_events(state: State<'_, AppState>) -> Result<Vec<FailoverEvent>, String> {
     state.db.list_failover_events()
 }
@@ -382,6 +400,8 @@ pub fn run() {
             cancel_run,
             complete_web_step,
             switch_exhausted_web_account,
+            resume_run,
+            share_handoff_file,
             get_failover_events,
             get_resource_snapshot,
         ])

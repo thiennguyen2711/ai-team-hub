@@ -1,6 +1,7 @@
-use crate::cli_runner::{execute_cli_task, simulate_step_execution};
+use crate::cli_runner::{execute_cli_task, hidden_command, simulate_step_execution};
 use crate::db::HubDb;
-use crate::models::{ConnectionMode, HandoffPacket, TaskNode, TaskStatus};
+use crate::handoff::{compose_prompt, split_summary, write_handoff_file, write_journal};
+use crate::models::{ConnectionMode, HandoffPacket, PlatformKind, TaskNode, TaskStatus};
 use crate::router::{classify_error_for_failover, select_candidate_accounts};
 use crate::sandbox::FileLeaseManager;
 use crate::webview_hub::{hibernate_account_webview, wake_isolated_webview};
@@ -185,6 +186,7 @@ impl HubEngine {
     ) {
         let mut in_flight: HashSet<String> = HashSet::new();
         let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut journaled: Vec<TaskStatus> = Vec::new();
 
         loop {
             let Some(run) = self.db.get_run(&run_id).ok().flatten() else {
@@ -192,6 +194,12 @@ impl HubEngine {
             };
             if run.status == "cancelled" {
                 break;
+            }
+
+            let states: Vec<TaskStatus> = run.tasks.iter().map(|t| t.status).collect();
+            if states != journaled {
+                journaled = states;
+                write_journal(&run);
             }
 
             let all_finished = run
@@ -305,22 +313,13 @@ impl HubEngine {
 
         let mut tried_ids = HashSet::new();
         let mut previous_failed_label: Option<(String, String)> = None;
-
-        let full_prompt = if upstream_handoff.main_content.is_empty()
-            || task.prompt_payload.contains(HANDOFF_MARKER)
-        {
-            task.prompt_payload.clone()
-        } else {
-            format!(
-                "{}\n\n{HANDOFF_MARKER}\nTiêu đề gợi ý: {}\nStyle / Thẻ cấu hình: {}\nTóm tắt: {}\nNội dung chính:\n{}",
-                task.prompt_payload,
-                upstream_handoff.title_suggestion,
-                upstream_handoff.style_tags,
-                upstream_handoff.summary,
-                upstream_handoff.main_content
-            )
-        };
-        task.prompt_payload = full_prompt.clone();
+        let all_tasks = self
+            .db
+            .get_run(&task.run_id)
+            .ok()
+            .flatten()
+            .map(|run| run.tasks)
+            .unwrap_or_default();
 
         loop {
             if self.is_cancelled(&task.run_id) {
@@ -364,6 +363,15 @@ impl HubEngine {
             task.assigned_account_label = Some(chosen.label.clone());
             task.assigned_mode = Some(chosen.mode);
             task.error_note = None;
+            let can_read_files = chosen.mode == ConnectionMode::Cli
+                && matches!(chosen.platform, PlatformKind::Claude | PlatformKind::ChatGpt);
+            task.prompt_payload = compose_prompt(
+                workspace_dir,
+                &task,
+                &all_tasks,
+                upstream_handoff,
+                can_read_files,
+            );
 
             // Chế độ Diễn Tập (Dry-Run) xử lý mượt cho cả bước CLI và bước Suno/Muse để kiểm thử toàn luồng
             if dry_run {
@@ -408,7 +416,8 @@ impl HubEngine {
                     self.active_cli_workers.fetch_add(1, Ordering::SeqCst);
                     let cancelled = self.wait_until_cancelled(task.run_id.clone());
                     let res =
-                        execute_cli_task(&chosen, workspace_dir, &full_prompt, cancelled).await;
+                        execute_cli_task(&chosen, workspace_dir, &task.prompt_payload, cancelled)
+                            .await;
                     self.active_cli_workers.fetch_sub(1, Ordering::SeqCst);
 
                     if self.is_cancelled(&task.run_id) {
@@ -440,6 +449,9 @@ impl HubEngine {
                     task.handoff = Some(upstream_handoff.clone());
                     task.status = TaskStatus::WaitingWeb;
                     let _ = self.db.update_task(&task);
+                    if let Err(e) = write_handoff_file(workspace_dir, &task) {
+                        eprintln!("{e}");
+                    }
 
                     // Đánh thức đúng Ngăn WebView cô lập của tài khoản này!
                     if let Err(e) = wake_isolated_webview(app, &chosen, Some(&task.title)) {
@@ -532,6 +544,88 @@ impl HubEngine {
         Ok(())
     }
 
+    /// Chạy tiếp: giữ nguyên bước đã xong, làm lại từ chỗ lỗi hoặc bị dừng.
+    pub fn resume_run(self: &Arc<Self>, app: AppHandle, run_id: &str) -> Result<(), String> {
+        let Some(run) = self.db.get_run(run_id)? else {
+            return Err("Không tìm thấy phiên chạy".into());
+        };
+        if run.status != "failed" && run.status != "cancelled" {
+            return Err("Chỉ chạy tiếp được phiên bị lỗi hoặc đã dừng".into());
+        }
+        if self
+            .active_drivers
+            .lock()
+            .map_err(|e| e.to_string())?
+            .contains(run_id)
+        {
+            return Err("Phiên đang dừng dở, hãy bấm lại sau vài giây".into());
+        }
+        for mut task in run.tasks {
+            if task.status == TaskStatus::Done {
+                continue;
+            }
+            task.status = TaskStatus::Pending;
+            task.assigned_account_id = None;
+            task.assigned_account_label = None;
+            task.assigned_mode = None;
+            task.handoff = None;
+            task.error_note = None;
+            self.db.update_task(&task)?;
+        }
+        self.db.update_run_status(run_id, "running")?;
+        let _ = app.emit("hub-state-changed", run_id);
+        self.launch_run(app, run_id.to_string(), false);
+        Ok(())
+    }
+
+    /// Chép CHÍNH FILE vào clipboard (Ctrl+V trong ô chat để đính kèm), hoặc mở thư mục để kéo thả.
+    pub fn share_handoff_file(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        action: &str,
+    ) -> Result<String, String> {
+        let Some(run) = self.db.get_run(run_id)? else {
+            return Err("Không tìm thấy phiên chạy".into());
+        };
+        let Some(task) = run
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id && t.status == TaskStatus::WaitingWeb)
+        else {
+            return Err("Bước này không còn chờ kết quả".into());
+        };
+        let file = write_handoff_file(Path::new(&run.workspace_dir), task)?;
+        // Explorer và Set-Clipboard không nhận đường dẫn dạng \\?\
+        let file = file.to_string_lossy().replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "");
+
+        if action == "show" {
+            let mut cmd = std::process::Command::new("explorer.exe");
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.raw_arg(format!("/select,\"{file}\""));
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Không mở được thư mục: {e}"))?;
+        } else {
+            let status = hidden_command("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Set-Clipboard -LiteralPath $env:HUB_FILE",
+                ])
+                .env("HUB_FILE", &file)
+                .status()
+                .map_err(|e| format!("Không chép được file: {e}"))?;
+            if !status.success() {
+                return Err("Không chép được file vào bộ nhớ tạm".into());
+            }
+        }
+        Ok(file)
+    }
+
     /// Sau khi mở lại app: bước đang chạy dở báo lỗi, bước chờ tải file được canh tiếp.
     pub fn recover_interrupted_runs(self: &Arc<Self>, app: AppHandle) {
         for run_id in self.db.running_run_ids().unwrap_or_default() {
@@ -600,17 +694,29 @@ impl HubEngine {
 
         if let Some(text) = notes_or_content {
             if !text.trim().is_empty() {
-                pkt.main_content = text.clone();
-                pkt.summary = text.lines().next().unwrap_or("Hoàn tất trên Web").to_string();
+                let (body, summary) = split_summary(text.trim());
+                pkt.main_content = body.to_string();
+                pkt.summary = if summary.is_empty() {
+                    body.lines().next().unwrap_or_default().chars().take(110).collect()
+                } else {
+                    summary
+                };
                 if let Some(rel) = task.target_file.clone() {
                     let target = crate::sandbox::resolve_jailed_path(&ws_dir, &rel)?;
                     crate::sandbox::backup_if_exists(&target)?;
-                    std::fs::write(&target, text.as_bytes())
+                    std::fs::write(&target, body.as_bytes())
                         .map_err(|e| format!("Không ghi được file kết quả: {e}"))?;
                     task.output_files.push(target.to_string_lossy().to_string());
                     pkt.artifacts.push(rel);
                 }
             }
+        }
+
+        if !has_text {
+            pkt.summary = match &captured_rel_file {
+                Some(file) => format!("Đã tải về file {file}"),
+                None => "Người dùng xác nhận đã làm xong trên Web".into(),
+            };
         }
 
         if let Some(rel_media) = captured_rel_file {
@@ -698,8 +804,6 @@ impl HubEngine {
         Ok(())
     }
 }
-
-const HANDOFF_MARKER: &str = "--- DỮ LIỆU BÀN GIAO TÓM TẮT TỪ AI BƯỚC TRƯỚC ---";
 
 fn build_compact_upstream_handoff(all_tasks: &[TaskNode], current: &TaskNode) -> HandoffPacket {
     if current.depends_on.is_empty() {
