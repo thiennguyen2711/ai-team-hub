@@ -313,6 +313,7 @@ impl HubEngine {
 
         let mut tried_ids = HashSet::new();
         let mut previous_failed_label: Option<(String, String)> = None;
+        let main_account_id = task.assigned_account_id.clone();
         let all_tasks = self
             .db
             .get_run(&task.run_id)
@@ -335,7 +336,12 @@ impl HubEngine {
                 task.expects_download,
             );
 
-            let Some(chosen) = candidates.into_iter().next() else {
+            // tài khoản chính được chọn trước nếu đang dùng được, không thì theo thứ tự ưu tiên
+            let pick = candidates
+                .iter()
+                .position(|a| Some(&a.id) == main_account_id.as_ref())
+                .unwrap_or(0);
+            let Some(chosen) = candidates.into_iter().nth(pick) else {
                 task.status = TaskStatus::Failed;
                 task.error_note = Some(
                     "Không còn tài khoản khả dụng nào trong chuỗi dự phòng (tất cả đang tắt hoặc đang chờ hồi lượt)."
@@ -565,7 +571,6 @@ impl HubEngine {
                 continue;
             }
             task.status = TaskStatus::Pending;
-            task.assigned_account_id = None;
             task.assigned_account_label = None;
             task.assigned_mode = None;
             task.handoff = None;

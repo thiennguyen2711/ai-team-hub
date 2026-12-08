@@ -136,6 +136,9 @@ pub struct StepTemplate {
     pub prompt_template: String,
     pub target_file: Option<String>,
     pub expects_download: bool,
+    /// Tài khoản được ưu tiên cho bước này; trống thì theo thứ tự ưu tiên chung
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +371,7 @@ mod tests {
                     prompt_template: String::new(),
                     target_file: None,
                     expects_download: false,
+                    main_account_id: None,
                 })
                 .collect(),
         }

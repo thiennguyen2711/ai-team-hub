@@ -427,8 +427,8 @@ impl HubDb {
             let dep_json = serde_json::to_string(&step.depends_on).map_err(|e| e.to_string())?;
 
             tx.execute(
-                "INSERT INTO tasks (id, run_id, ord, step_key, title, role_name, preferred_platforms_json, depends_on_json, target_file, expects_download, status, prompt_payload, output_files_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, '[]', ?12)",
+                "INSERT INTO tasks (id, run_id, ord, step_key, title, role_name, preferred_platforms_json, depends_on_json, target_file, expects_download, status, prompt_payload, output_files_json, updated_at, assigned_account_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, '[]', ?12, ?13)",
                 params![
                     task_id,
                     run_id,
@@ -442,6 +442,7 @@ impl HubDb {
                     if step.expects_download { 1 } else { 0 },
                     prompt,
                     now,
+                    step.main_account_id, // tài khoản chính của bước, lúc chưa chạy
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -457,7 +458,7 @@ impl HubDb {
                 target_file: step.target_file.clone(),
                 expects_download: step.expects_download,
                 status: TaskStatus::Pending,
-                assigned_account_id: None,
+                assigned_account_id: step.main_account_id.clone(),
                 assigned_account_label: None,
                 assigned_mode: None,
                 prompt_payload: prompt,
@@ -776,6 +777,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Hãy xây dựng concept bài hát/dự án âm nhạc cho mục tiêu: {{GOAL}}. Trả về JSON gồm các trường: summary, title_suggestion, style_tags, main_content.".into(),
                     target_file: Some("01-concept.md".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
                 StepTemplate {
                     step_key: "lyrics_style".into(),
@@ -786,6 +788,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Dựa trên concept trước đó cho '{{GOAL}}', hãy viết lời bài hát hoàn chỉnh có chia [Intro], [Verse], [Chorus], [Outro] và chuỗi thẻ Style of Music tiếng Anh chuẩn cho Suno. Xuất JSON: summary, title_suggestion, style_tags, main_content.".into(),
                     target_file: Some("02-loi-bai-hat-va-style.md".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
                 StepTemplate {
                     step_key: "suno_audio".into(),
@@ -796,6 +799,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Sử dụng lời bài hát và Style tags từ bước trước để tạo và tải xuống file nhạc (.mp3 / .wav) cho '{{GOAL}}'.".into(),
                     target_file: None,
                     expects_download: true,
+                    main_account_id: None,
                 },
                 StepTemplate {
                     step_key: "web_player".into(),
@@ -806,6 +810,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Tạo trang giao diện HTML/CSS/JS phát nhạc hiện đại trong thư mục dự án, hiển thị lời bài hát và kết nối file nhạc vừa tải về cho '{{GOAL}}'.".into(),
                     target_file: Some("index-music-player.html".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
             ],
         },
@@ -823,6 +828,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Thiết kế kiến trúc chi tiết và danh sách module cần làm cho yêu cầu: {{GOAL}}. Xuất JSON gồm summary, title_suggestion, style_tags, main_content.".into(),
                     target_file: Some("01-kien-truc.md".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
                 StepTemplate {
                     step_key: "core_code".into(),
@@ -833,6 +839,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Triển khai phần logic cốt lõi dựa trên bản kiến trúc cho: {{GOAL}}.".into(),
                     target_file: Some("02-ket-qua-code.md".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
                 StepTemplate {
                     step_key: "qa_audit".into(),
@@ -843,6 +850,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Rà soát lỗi logic, hiệu năng và bảo mật cho kết quả vừa xây dựng của yêu cầu: {{GOAL}}.".into(),
                     target_file: Some("03-bao-cao-kiem-thu.md".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
             ],
         },
@@ -860,6 +868,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Nghiên cứu dữ liệu toàn diện, số liệu và các luận điểm chính cho chủ đề: {{GOAL}}.".into(),
                     target_file: Some("01-du-lieu-nghien-cuu.md".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
                 StepTemplate {
                     step_key: "counter_angle".into(),
@@ -870,6 +879,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Đưa ra các góc nhìn phản biện sắc sảo, rủi ro thường bị bỏ sót cho chủ đề: {{GOAL}}.".into(),
                     target_file: Some("02-goc-nhin-phan-bien.md".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
                 StepTemplate {
                     step_key: "final_article".into(),
@@ -880,6 +890,7 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     prompt_template: "Kết hợp dữ liệu nghiên cứu và góc nhìn phản biện để viết bản tài liệu xuất sắc nhất cho: {{GOAL}}.".into(),
                     target_file: Some("03-tai-lieu-hoan-chinh.md".into()),
                     expects_download: false,
+                    main_account_id: None,
                 },
             ],
         },
