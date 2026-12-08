@@ -107,6 +107,9 @@ export const api = {
   getRunById: (runId: string) =>
     callBackend<WorkflowRun | null>("get_run_by_id", { runId }),
   cancelRun: (runId: string) => callBackend<void>("cancel_run", { runId }),
+  resumeRun: (runId: string) => callBackend<void>("resume_run", { runId }),
+  shareHandoffFile: (runId: string, taskId: string, action: "copy" | "show") =>
+    callBackend<string>("share_handoff_file", { runId, taskId, action }),
   completeWebStep: (
     runId: string,
     taskId: string,

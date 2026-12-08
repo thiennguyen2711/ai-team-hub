@@ -236,11 +236,8 @@ export function App() {
         preferred_platforms: [step2Platform, "claude"],
         depends_on: ["step_plan"],
         prompt_template: "Thực thi chi tiết dựa trên kế hoạch cho: {{GOAL}}.",
-        target_file:
-          step2Platform === "suno" || step2Platform === "muse"
-            ? null
-            : "02-san-pham.md",
-        expects_download: step2Platform === "suno" || step2Platform === "muse",
+        target_file: step2Platform === "suno" ? null : "02-san-pham.md",
+        expects_download: step2Platform === "suno",
       },
       {
         step_key: "step_finish",
@@ -475,6 +472,20 @@ export function App() {
                         Dừng phiên chạy
                       </button>
                     )}
+                    {(currentRun?.status === "failed" ||
+                      currentRun?.status === "cancelled") && (
+                      <button
+                        class="btn"
+                        title="Giữ các bước đã xong, chỉ làm lại từ chỗ lỗi hoặc bị dừng"
+                        onClick={() =>
+                          api
+                            .resumeRun(currentRun.id)
+                            .catch((e) => showToast(String(e)))
+                        }
+                      >
+                        ⏯ Chạy tiếp từ bước lỗi
+                      </button>
+                    )}
                     <button
                       class="btn btn-primary"
                       onClick={handleStartWorkflow}
@@ -594,7 +605,7 @@ export function App() {
             </section>
 
             {/* Thanh Bàn Giao Nhanh 1 Chạm khi có Ngăn Web (Suno / Muse / DeepSeek / Web) đang mở */}
-            {waitingWebTasks.map((wTask) => (
+            {(currentRun?.status === "running" ? waitingWebTasks : []).map((wTask) => (
               <section key={wTask.id} class="web-bridge-box">
                 <div
                   style={{
@@ -685,6 +696,35 @@ export function App() {
                   >
                     📄 Copy Toàn bộ Prompt bước này
                   </button>
+                  {!wTask.expects_download && (
+                    <>
+                      <button
+                        class="btn btn-sm"
+                        onClick={() =>
+                          api
+                            .shareHandoffFile(wTask.run_id, wTask.id, "copy")
+                            .then(() =>
+                              showToast(
+                                "Đã chép file bàn giao. Bấm vào ô chat rồi nhấn Ctrl+V để đính kèm."
+                              )
+                            )
+                            .catch((e) => showToast(String(e)))
+                        }
+                      >
+                        📎 Chép file bàn giao
+                      </button>
+                      <button
+                        class="btn btn-sm"
+                        onClick={() =>
+                          api
+                            .shareHandoffFile(wTask.run_id, wTask.id, "show")
+                            .catch((e) => showToast(String(e)))
+                        }
+                      >
+                        📂 Mở thư mục chứa file
+                      </button>
+                    </>
+                  )}
                 </div>
 
                 {wTask.handoff?.main_content && (
