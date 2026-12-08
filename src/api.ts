@@ -82,6 +82,7 @@ export const api = {
   hibernateAllWeb: () => callBackend<number>("hibernate_all_web"),
   detectClis: () => callBackend<CliDetectionStatus[]>("detect_clis"),
   getPresets: () => callBackend<WorkflowPreset[]>("get_presets"),
+  deletePreset: (id: string) => callBackend<void>("delete_preset", { id }),
   saveCustomPreset: (preset: WorkflowPreset) =>
     callBackend<void>("save_custom_preset", { preset }),
   getDefaultWorkspace: () => callBackend<string>("get_default_workspace"),

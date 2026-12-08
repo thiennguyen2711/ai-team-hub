@@ -85,8 +85,13 @@ export function App() {
       ]);
       setSchedules(schs);
       setAccounts(accs);
-      setPresets(
-        [...prs].sort((a, b) => a.name.localeCompare(b.name, "vi", { numeric: true }))
+      const sorted = [...prs].sort((a, b) =>
+        a.name.localeCompare(b.name, "vi", { numeric: true })
+      );
+      setPresets(sorted);
+      // Quy trình đang chọn bị xóa thì chọn quy trình đầu còn lại
+      setSelectedPresetId((cur) =>
+        sorted.some((p) => p.id === cur) ? cur : (sorted[0]?.id ?? "")
       );
       if (latest) setCurrentRun(latest);
       setFailovers(evs);
@@ -238,6 +243,19 @@ export function App() {
       setEditing(null);
       await refreshAll();
       showToast("Đã lưu thay đổi quy trình");
+    } catch (e) {
+      showToast(`Lỗi: ${String(e)}`);
+    }
+  };
+
+  const handleDeletePresets = async (ids: string[], label: string) => {
+    if (!ids.length) return;
+    if (!window.confirm(`Xóa ${label}? Lịch hẹn dùng quy trình này cũng bị xóa. Không hoàn tác được.`)) return;
+    try {
+      for (const id of ids) await api.deletePreset(id);
+      setEditing(null);
+      await refreshAll();
+      showToast(`Đã xóa ${label}`);
     } catch (e) {
       showToast(`Lỗi: ${String(e)}`);
     }
@@ -773,7 +791,9 @@ export function App() {
                     rows={4}
                     style={{ flex: 1 }}
                     placeholder={
-                      wTask.expects_download
+                      wTask.collect_downloads
+                        ? `Đã gom ${wTask.output_files.length} file. Tải đủ các cảnh rồi bấm Hoàn tất (ghi chú tùy chọn)...`
+                        : wTask.expects_download
                         ? "(Tùy chọn) Ghi chú trước khi chuyển sang bước kế tiếp..."
                         : "Bắt buộc: dán kết quả văn bản từ Web vào đây..."
                     }
@@ -1234,6 +1254,19 @@ export function App() {
                 <h2 class="panel-title">
                   + Tự Lắp Ghép Quy Trình Phối Hợp Đội Ngũ AI Mới
                 </h2>
+                {presets.length > 0 && (
+                  <button
+                    class="btn btn-sm btn-danger"
+                    onClick={() =>
+                      handleDeletePresets(
+                        presets.map((p) => p.id),
+                        `tất cả ${presets.length} quy trình`
+                      )
+                    }
+                  >
+                    🗑 Xóa hết quy trình
+                  </button>
+                )}
               </div>
               <div class="form-grid">
                 <div class="field">
@@ -1447,6 +1480,34 @@ export function App() {
                           />
                         </div>
                       </div>
+                      <div class="row">
+                        <label class="row">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(s.allow_commands)}
+                            onChange={(e) =>
+                              updateStep(idx, {
+                                allow_commands: (e.target as HTMLInputElement).checked,
+                              })
+                            }
+                          />
+                          <span>Cho AI tự chạy lệnh trong thư mục dự án (dựng video...), chờ tối đa 30 phút</span>
+                        </label>
+                        {s.expects_download && (
+                          <label class="row">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(s.collect_downloads)}
+                              onChange={(e) =>
+                                updateStep(idx, {
+                                  collect_downloads: (e.target as HTMLInputElement).checked,
+                                })
+                              }
+                            />
+                            <span>Gom nhiều file tải về, xong khi bấm Hoàn tất</span>
+                          </label>
+                        )}
+                      </div>
                       <div class="task-meta">
                         Dự phòng khi hết lượt:{" "}
                         {s.preferred_platforms
@@ -1471,6 +1532,12 @@ export function App() {
                       onClick={() => setEditing(structuredClone(p))}
                     >
                       ✏️ Sửa
+                    </button>
+                    <button
+                      class="btn btn-sm btn-danger"
+                      onClick={() => handleDeletePresets([p.id], `quy trình "${p.name}"`)}
+                    >
+                      🗑 Xóa
                     </button>
                     <button
                       class="btn btn-sm btn-primary"
@@ -1504,6 +1571,8 @@ export function App() {
                         {s.main_account_id && (
                           <span class="chip">Tài khoản: {accountName(s.main_account_id)}</span>
                         )}
+                        {s.allow_commands && <span class="chip">Tự chạy lệnh</span>}
+                        {s.collect_downloads && <span class="chip">Gom nhiều file</span>}
                       </div>
                     </div>
                   ))}

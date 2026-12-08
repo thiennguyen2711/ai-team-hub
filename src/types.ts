@@ -51,6 +51,8 @@ export interface StepTemplate {
   target_file: string | null;
   expects_download: boolean;
   main_account_id?: string | null;
+  allow_commands?: boolean;
+  collect_downloads?: boolean;
 }
 
 export interface WorkflowPreset {
@@ -78,6 +80,8 @@ export interface TaskNode {
   depends_on: string[];
   target_file: string | null;
   expects_download: boolean;
+  allow_commands?: boolean;
+  collect_downloads?: boolean;
   status: TaskStatus;
   assigned_account_id: string | null;
   assigned_account_label: string | null;
