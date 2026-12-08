@@ -1,6 +1,6 @@
 use crate::models::{
     AccountProfile, ConnectionMode, FailoverEvent, HandoffPacket, NewAccountInput, PlatformKind,
-    StepTemplate, TaskNode, TaskStatus, WorkflowPreset, WorkflowRun,
+    Schedule, StepTemplate, TaskNode, TaskStatus, WorkflowPreset, WorkflowRun,
 };
 use chrono::{Local, Utc};
 use rusqlite::{params, Connection};
@@ -83,6 +83,17 @@ impl HubDb {
                  to_account TEXT NOT NULL,
                  reason TEXT NOT NULL,
                  created_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS schedules (
+                 id TEXT PRIMARY KEY,
+                 goal TEXT NOT NULL,
+                 workspace_dir TEXT NOT NULL,
+                 preset_id TEXT NOT NULL,
+                 dry_run INTEGER NOT NULL DEFAULT 0,
+                 next_run_at INTEGER NOT NULL,
+                 every_seconds INTEGER NOT NULL,
+                 runs_left INTEGER NOT NULL,
+                 last_note TEXT
              );",
         )
         .map_err(|e| e.to_string())?;
@@ -584,6 +595,79 @@ impl HubDb {
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn has_running_run_in(&self, workspace_dir: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE status = 'running' AND workspace_dir = ?1)",
+            params![workspace_dir],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_schedules(&self) -> Result<Vec<Schedule>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, goal, workspace_dir, preset_id, dry_run, next_run_at, every_seconds, runs_left, last_note
+                 FROM schedules ORDER BY (runs_left = 0), next_run_at",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Schedule {
+                    id: r.get(0)?,
+                    goal: r.get(1)?,
+                    workspace_dir: r.get(2)?,
+                    preset_id: r.get(3)?,
+                    dry_run: r.get(4)?,
+                    next_run_at: r.get(5)?,
+                    every_seconds: r.get(6)?,
+                    runs_left: r.get(7)?,
+                    last_note: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn add_schedule(&self, s: &Schedule) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO schedules (id, goal, workspace_dir, preset_id, dry_run, next_run_at, every_seconds, runs_left)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                Uuid::new_v4().to_string(),
+                s.goal.trim(),
+                s.workspace_dir.trim(),
+                s.preset_id,
+                s.dry_run,
+                s.next_run_at,
+                s.every_seconds,
+                s.runs_left
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_schedule(&self, s: &Schedule) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE schedules SET next_run_at = ?1, runs_left = ?2, last_note = ?3 WHERE id = ?4",
+            params![s.next_run_at, s.runs_left, s.last_note, s.id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_schedule(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn latest_run(&self) -> Result<Option<WorkflowRun>, String> {

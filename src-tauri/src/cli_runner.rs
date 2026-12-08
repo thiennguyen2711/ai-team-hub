@@ -32,12 +32,41 @@ pub fn detect_installed_clis() -> Vec<CliDetectionStatus> {
 }
 
 fn resolve_command_on_windows(cmd_name: &str) -> Option<String> {
-    let mut cmd = std::process::Command::new("where.exe");
-    cmd.arg(cmd_name);
+    // PATH của app là bản chụp lúc mở: CLI vừa cài chỉ thấy được qua PATH mới trong registry
+    where_exe(cmd_name, None).or_else(|| where_exe(cmd_name, Some(&registry_path()?)))
+}
+
+fn hidden_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn registry_path() -> Option<String> {
+    let output = hidden_command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')",
+        ])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn where_exe(cmd_name: &str, path: Option<&str>) -> Option<String> {
+    let mut cmd = hidden_command("where.exe");
+    cmd.arg(cmd_name);
+    if let Some(path) = path {
+        cmd.env("PATH", path);
     }
     let output = cmd.output().ok()?;
     if !output.status.success() {
@@ -55,12 +84,53 @@ fn resolve_command_on_windows(cmd_name: &str) -> Option<String> {
     with_ext(&[".exe"]).or_else(|| with_ext(&[".cmd", ".bat"]))
 }
 
-fn missing_cli_message(platform: PlatformKind, cli: &str) -> String {
-    if platform == PlatformKind::Antigravity {
-        format!("Máy chưa có lệnh `{cli}`. Hãy cài Antigravity rồi mở lại phần mềm.")
-    } else {
-        format!("Máy chưa cài `{cli}`. Bấm 'Đổi sang Web' để đăng nhập, hoặc cài CLI rồi mở lại phần mềm.")
+/// Gói winget chính hãng của từng lệnh; lệnh ngoài danh sách thì không tự cài.
+fn winget_id(cli: &str) -> Option<&'static str> {
+    match cli {
+        "claude" => Some("Anthropic.ClaudeCode"),
+        "codex" => Some("OpenAI.Codex"),
+        "agy" => Some("Google.AntigravityCLI"),
+        _ => None,
     }
+}
+
+fn missing_cli_message(cli: &str) -> String {
+    if cli == "gemini" {
+        "Gemini CLI đã ngừng nhận tài khoản Google cá nhân (từ 18/06/2026). Bấm 'Đổi sang Web', hoặc dùng thẻ Antigravity.".into()
+    } else {
+        format!("Máy chưa cài `{cli}` và phần mềm không biết gói cài của lệnh này. Bấm 'Đổi sang Web', hoặc tự cài rồi mở lại phần mềm.")
+    }
+}
+
+/// Kịch bản PowerShell của cửa sổ đăng nhập. Không dùng dấu nháy kép vì còn đi qua `cmd /C start`.
+fn login_script(account: &AccountProfile, cli: &str, resolved: Option<&str>) -> Result<String, String> {
+    let label = account.label.replace(['\'', '"'], "");
+    let dir = account.profile_dir.replace('\'', "''");
+    let run = match resolved {
+        // Gọi đúng file .exe/.cmd: gõ tên trần, PowerShell chọn .ps1 và có thể bị chính sách chặn
+        Some(path) => format!("& '{}'", path.replace('\'', "''")),
+        None => {
+            let id = winget_id(cli).ok_or_else(|| missing_cli_message(cli))?;
+            format!(
+                "Write-Host 'Máy chưa có `{cli}`. Đang cài {id} bằng winget (đóng cửa sổ này nếu muốn huỷ)...' -ForegroundColor Yellow; \
+                 winget install --id {id} -e --source winget; \
+                 $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'); \
+                 $cli = (Get-Command {cli} -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source; \
+                 if ($cli) {{ & $cli }} else {{ Write-Host 'Chưa cài được `{cli}`, xem thông báo phía trên.' -ForegroundColor Red }}"
+            )
+        }
+    };
+
+    Ok(format!(
+        "$Host.UI.RawUI.WindowTitle = 'Đăng nhập cô lập: {label}'; \
+         $env:CLAUDE_CONFIG_DIR = '{dir}'; \
+         $env:GEMINI_CLI_HOME = '{dir}'; \
+         $env:CODEX_HOME = '{dir}'; \
+         $env:AGY_PROFILE_DIR = '{dir}'; \
+         Write-Host '=== HỒ SƠ CÔ LẬP: {label} ===' -ForegroundColor Cyan; \
+         Write-Host 'Thư mục lưu phiên đăng nhập riêng: {dir}' -ForegroundColor DarkGray; \
+         {run}"
+    ))
 }
 
 /// Mở cửa sổ PowerShell riêng biệt với thư mục cấu hình cô lập để người dùng đăng nhập 1 lần cho tài khoản CLI đó.
@@ -76,31 +146,8 @@ pub fn open_isolated_cli_login_terminal(account: &AccountProfile) -> Result<(), 
         return Err("Nền tảng này sử dụng Ngăn Web Cô Lập, hãy bấm 'Mở Ngăn Web Đăng Nhập'.".into());
     }
 
-    // Kiểm tra trước khi mở cửa sổ, tránh báo "đã mở" trong khi lệnh không tồn tại
-    let resolved = resolve_command_on_windows(cli)
-        .ok_or_else(|| missing_cli_message(account.platform, cli))?;
-
-    let script = format!(
-        "$Host.UI.RawUI.WindowTitle = 'Đăng nhập cô lập: {}'; \
-         $env:CLAUDE_CONFIG_DIR = '{}'; \
-         $env:GEMINI_CLI_HOME = '{}'; \
-         $env:CODEX_HOME = '{}'; \
-         $env:AGY_PROFILE_DIR = '{}'; \
-         Write-Host '=== HỒ SƠ CÔ LẬP: {} ===' -ForegroundColor Cyan; \
-         Write-Host 'Thư mục lưu phiên đăng nhập riêng: {}' -ForegroundColor DarkGray; \
-         Write-Host 'Đang khởi chạy lệnh `{}` để bạn đăng nhập tài khoản...' -ForegroundColor Green; \
-         & '{}'",
-        account.label.replace('\'', ""),
-        account.profile_dir,
-        account.profile_dir,
-        account.profile_dir,
-        account.profile_dir,
-        account.label.replace('\'', ""),
-        account.profile_dir,
-        cli,
-        // Gọi đúng file .exe/.cmd: gõ tên trần, PowerShell chọn .ps1 và có thể bị chính sách chặn
-        resolved.replace('\'', "''")
-    );
+    // Thiếu CLI thì chính cửa sổ này cài rồi đăng nhập luôn
+    let script = login_script(account, cli, resolve_command_on_windows(cli).as_deref())?;
 
     std::process::Command::new("cmd.exe")
         .args(["/C", "start", "powershell.exe", "-NoExit", "-Command", &script])
@@ -322,4 +369,39 @@ pub async fn simulate_step_execution(
     };
 
     Ok(pkt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ConnectionMode;
+
+    #[test]
+    fn login_script_installs_only_known_missing_clis() {
+        let account = AccountProfile {
+            id: "a".into(),
+            label: "Nick 'chính'".into(),
+            account_hint: "test".into(),
+            platform: PlatformKind::Claude,
+            mode: ConnectionMode::Cli,
+            cli_command: "claude".into(),
+            web_url: String::new(),
+            profile_dir: "C:\\temp".into(),
+            priority: 1,
+            enabled: true,
+            cooldown_until: None,
+            last_error: None,
+        };
+
+        let missing = login_script(&account, "claude", None).unwrap();
+        assert!(missing.contains("winget install --id Anthropic.ClaudeCode"));
+        assert!(!missing.contains('"'));
+
+        let installed = login_script(&account, "claude", Some("C:\\bin\\claude.exe")).unwrap();
+        assert!(installed.contains("& 'C:\\bin\\claude.exe'"));
+        assert!(!installed.contains("winget"));
+
+        assert!(login_script(&account, "gemini", None).is_err());
+        assert!(login_script(&account, "lenh-la", None).is_err());
+    }
 }

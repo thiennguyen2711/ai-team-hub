@@ -281,9 +281,76 @@ pub struct CliDetectionStatus {
     pub resolved_path: Option<String>,
 }
 
+/// Lịch chạy tự động. Thời điểm là giây epoch; `every_seconds = 0` là chạy 1 lần.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Schedule {
+    #[serde(default)]
+    pub id: String,
+    pub goal: String,
+    pub workspace_dir: String,
+    pub preset_id: String,
+    pub dry_run: bool,
+    pub next_run_at: i64,
+    pub every_seconds: i64,
+    pub runs_left: i64,
+    #[serde(default)]
+    pub last_note: Option<String>,
+}
+
+impl Schedule {
+    pub fn validate(&self, now: i64) -> Result<(), String> {
+        if self.goal.trim().is_empty() || self.workspace_dir.trim().is_empty() {
+            return Err("Cần có đề bài và thư mục dự án.".into());
+        }
+        if !(1..=1000).contains(&self.runs_left) {
+            return Err("Số lần chạy phải từ 1 đến 1000.".into());
+        }
+        if self.runs_left > 1 && self.every_seconds < 3600 {
+            return Err("Chu kỳ lặp tối thiểu là 1 giờ.".into());
+        }
+        if self.next_run_at < now - 60 {
+            return Err("Giờ chạy đã qua, hãy chọn lại.".into());
+        }
+        Ok(())
+    }
+
+    /// Tính 1 lượt vừa chạy. Các lượt lỡ khi app đóng bị bỏ qua, không chạy dồn.
+    pub fn advance(&mut self, now: i64) {
+        self.runs_left -= 1;
+        if self.runs_left > 0 {
+            let every = self.every_seconds.max(1);
+            self.next_run_at += ((now - self.next_run_at) / every + 1) * every;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_validates_and_skips_missed_slots() {
+        let mut s = Schedule {
+            id: String::new(),
+            goal: "g".into(),
+            workspace_dir: "C:\\temp".into(),
+            preset_id: "p".into(),
+            dry_run: true,
+            next_run_at: 10_000,
+            every_seconds: 3600,
+            runs_left: 3,
+            last_note: None,
+        };
+        assert!(s.validate(10_000).is_ok());
+        assert!(s.validate(20_000).is_err());
+
+        // Mở app trễ 2,5 giờ: chạy 1 lần rồi nhảy tới mốc tương lai gần nhất
+        s.advance(19_000);
+        assert_eq!((s.runs_left, s.next_run_at), (2, 20_800));
+
+        s.every_seconds = 60;
+        assert!(s.validate(20_000).is_err());
+    }
 
     fn preset(steps: &[(&str, &[&str])]) -> WorkflowPreset {
         WorkflowPreset {

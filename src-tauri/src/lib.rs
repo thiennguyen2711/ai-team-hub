@@ -10,7 +10,7 @@ use cli_runner::{detect_installed_clis, open_isolated_cli_login_terminal};
 use db::HubDb;
 use models::{
     AccountProfile, CliDetectionStatus, ConnectionMode, FailoverEvent, NewAccountInput,
-    ResourceSnapshot, WorkflowPreset, WorkflowRun,
+    ResourceSnapshot, Schedule, WorkflowPreset, WorkflowRun,
 };
 use orchestrator::HubEngine;
 use std::path::PathBuf;
@@ -155,6 +155,26 @@ fn start_workflow(
     dry_run: bool,
     simulate_failover: bool,
 ) -> Result<WorkflowRun, String> {
+    launch_workflow(
+        app,
+        &state,
+        &goal,
+        &workspace_dir,
+        &preset_id,
+        dry_run,
+        simulate_failover,
+    )
+}
+
+fn launch_workflow(
+    app: AppHandle,
+    state: &AppState,
+    goal: &str,
+    workspace_dir: &str,
+    preset_id: &str,
+    dry_run: bool,
+    simulate_failover: bool,
+) -> Result<WorkflowRun, String> {
     if goal.trim().is_empty() {
         return Err("Vui lòng nhập mục tiêu / đề bài cần giao cho đội ngũ AI.".into());
     }
@@ -174,6 +194,69 @@ fn start_workflow(
         .engine
         .launch_run(app, run.id.clone(), simulate_failover);
     Ok(run)
+}
+
+#[tauri::command]
+fn get_schedules(state: State<'_, AppState>) -> Result<Vec<Schedule>, String> {
+    state.db.list_schedules()
+}
+
+#[tauri::command]
+fn add_schedule(state: State<'_, AppState>, schedule: Schedule) -> Result<(), String> {
+    schedule.validate(chrono::Utc::now().timestamp())?;
+    if !state
+        .db
+        .list_presets()?
+        .iter()
+        .any(|p| p.id == schedule.preset_id)
+    {
+        return Err("Không tìm thấy quy trình đã chọn".into());
+    }
+    state.db.add_schedule(&schedule)
+}
+
+#[tauri::command]
+fn delete_schedule(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_schedule(&id)
+}
+
+fn run_due_schedules(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let now = chrono::Utc::now().timestamp();
+    let mut changed = false;
+    for mut s in state.db.list_schedules().unwrap_or_default() {
+        if s.runs_left <= 0 || s.next_run_at > now {
+            continue;
+        }
+        if state
+            .db
+            .has_running_run_in(&s.workspace_dir)
+            .unwrap_or(true)
+        {
+            s.last_note = Some("Đang chờ phiên trước trong thư mục này chạy xong".into());
+        } else {
+            let stamp = chrono::Local::now().format("%H:%M %d/%m");
+            let result = launch_workflow(
+                app.clone(),
+                &state,
+                &s.goal,
+                &s.workspace_dir,
+                &s.preset_id,
+                s.dry_run,
+                false,
+            );
+            s.last_note = Some(match result {
+                Ok(_) => format!("Đã chạy lúc {stamp}"),
+                Err(e) => format!("Lỗi lúc {stamp}: {e}"),
+            });
+            s.advance(now);
+        }
+        let _ = state.db.update_schedule(&s);
+        changed = true;
+    }
+    if changed {
+        let _ = app.emit("hub-state-changed", "schedules");
+    }
 }
 
 #[tauri::command]
@@ -264,6 +347,13 @@ pub fn run() {
             move |app| {
                 engine_for_setup.start_downloads_watcher(app.handle().clone());
                 engine_for_setup.recover_interrupted_runs(app.handle().clone());
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        run_due_schedules(&handle);
+                    }
+                });
                 Ok(())
             }
         })
@@ -284,6 +374,9 @@ pub fn run() {
             save_custom_preset,
             get_default_workspace,
             start_workflow,
+            get_schedules,
+            add_schedule,
+            delete_schedule,
             get_latest_run,
             get_run_by_id,
             cancel_run,
