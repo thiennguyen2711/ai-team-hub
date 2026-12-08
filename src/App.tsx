@@ -38,8 +38,9 @@ export function App() {
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
     "preset_music_media_7ai"
   );
-  const [dryRun, setDryRun] = useState<boolean>(true);
-  const [simulateFailover, setSimulateFailover] = useState<boolean>(true);
+  // Mặc định chạy thật: quên bỏ tick diễn tập thì ra kết quả mẫu mà tưởng thật
+  const [dryRun, setDryRun] = useState<boolean>(false);
+  const [simulateFailover, setSimulateFailover] = useState<boolean>(false);
   const [webNotes, setWebNotes] = useState<Record<string, string>>({});
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [scheduleKind, setScheduleKind] = useState<"once" | "hour" | "day">("once");
@@ -84,7 +85,9 @@ export function App() {
       ]);
       setSchedules(schs);
       setAccounts(accs);
-      setPresets(prs);
+      setPresets(
+        [...prs].sort((a, b) => a.name.localeCompare(b.name, "vi", { numeric: true }))
+      );
       if (latest) setCurrentRun(latest);
       setFailovers(evs);
       setResources(snap);
@@ -92,6 +95,11 @@ export function App() {
       console.error(err);
     }
   };
+
+  // Mỗi tab mở từ đầu trang, không giữ vị trí cuộn của tab trước
+  useEffect(() => {
+    document.querySelector(".main-area")?.scrollTo(0, 0);
+  }, [tab]);
 
   useEffect(() => {
     api.getDefaultWorkspace().then((dir) => setWorkspaceDir(dir));
@@ -211,6 +219,32 @@ export function App() {
       showToast(`Lỗi: ${String(e)}`);
     }
   };
+
+  const [editing, setEditing] = useState<WorkflowPreset | null>(null);
+
+  const updateStep = (idx: number, patch: Partial<StepTemplate>) =>
+    setEditing((p) =>
+      p && { ...p, steps: p.steps.map((s, i) => (i === idx ? { ...s, ...patch } : s)) }
+    );
+
+  const handleSaveEdit = async () => {
+    if (!editing) return;
+    if (!editing.name.trim()) {
+      showToast("Quy trình cần có tên");
+      return;
+    }
+    try {
+      await api.saveCustomPreset(editing);
+      setEditing(null);
+      await refreshAll();
+      showToast("Đã lưu thay đổi quy trình");
+    } catch (e) {
+      showToast(`Lỗi: ${String(e)}`);
+    }
+  };
+
+  const accountName = (id?: string | null) =>
+    accounts.find((a) => a.id === id)?.label ?? "(tài khoản đã xóa)";
 
   const handleCreateCustomPreset = async () => {
     if (!customName.trim()) {
@@ -1290,22 +1324,161 @@ export function App() {
               </div>
             </section>
 
-            {presets.map((p) => (
+            {presets.map((p) =>
+              editing?.id === p.id ? (
+              <section key={p.id} class="panel">
+                <div class="panel-header">
+                  <h3 class="panel-title">✏️ Sửa quy trình</h3>
+                  <div class="row">
+                    <button class="btn btn-sm" onClick={() => setEditing(null)}>
+                      Hủy
+                    </button>
+                    <button class="btn btn-sm btn-primary" onClick={handleSaveEdit}>
+                      Lưu thay đổi
+                    </button>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label>Tên quy trình</label>
+                    <input
+                      type="text"
+                      value={editing.name}
+                      onInput={(e) => {
+                        const name = (e.target as HTMLInputElement).value;
+                        setEditing((x) => x && { ...x, name });
+                      }}
+                    />
+                  </div>
+                  <div class="field">
+                    <label>Mô tả ngắn</label>
+                    <input
+                      type="text"
+                      value={editing.description}
+                      onInput={(e) => {
+                        const description = (e.target as HTMLInputElement).value;
+                        setEditing((x) => x && { ...x, description });
+                      }}
+                    />
+                  </div>
+                </div>
+                {editing.steps.map((s, idx) => {
+                  const mainPlatform = s.preferred_platforms[0];
+                  return (
+                    <div key={s.step_key} class="task-card" style={{ marginTop: "10px" }}>
+                      <div class="form-grid">
+                        <div class="field">
+                          <label>Bước {idx + 1}: tên bước</label>
+                          <input
+                            type="text"
+                            value={s.title}
+                            onInput={(e) =>
+                              updateStep(idx, { title: (e.target as HTMLInputElement).value })
+                            }
+                          />
+                        </div>
+                        <div class="field">
+                          <label>AI chính</label>
+                          <select
+                            value={mainPlatform}
+                            onChange={(e) => {
+                              const pl = (e.target as HTMLSelectElement).value as PlatformKind;
+                              updateStep(idx, {
+                                preferred_platforms: [pl, ...s.preferred_platforms.filter((x) => x !== pl)],
+                                main_account_id: null,
+                              });
+                            }}
+                          >
+                            {(Object.keys(PLATFORM_META) as PlatformKind[]).map((k) => (
+                              <option key={k} value={k}>
+                                {PLATFORM_META[k].name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label>Tài khoản chính</label>
+                          <select
+                            value={s.main_account_id ?? ""}
+                            onChange={(e) =>
+                              updateStep(idx, {
+                                main_account_id: (e.target as HTMLSelectElement).value || null,
+                              })
+                            }
+                          >
+                            <option value="">Tự chọn theo thứ tự ưu tiên</option>
+                            {accounts
+                              .filter((a) => a.platform === mainPlatform)
+                              .map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.label} ({a.mode === "cli" ? "CLI" : "Web"}
+                                  {a.enabled ? "" : ", đang tắt"})
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                        {!s.expects_download && (
+                          <div class="field">
+                            <label>File kết quả</label>
+                            <input
+                              type="text"
+                              value={s.target_file ?? ""}
+                              onInput={(e) =>
+                                updateStep(idx, {
+                                  target_file: (e.target as HTMLInputElement).value.trim() || null,
+                                })
+                              }
+                            />
+                          </div>
+                        )}
+                        <div class="field full">
+                          <label>Việc giao cho AI ({"{{GOAL}}"} = đề bài)</label>
+                          <textarea
+                            rows={3}
+                            value={s.prompt_template}
+                            onInput={(e) =>
+                              updateStep(idx, {
+                                prompt_template: (e.target as HTMLTextAreaElement).value,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div class="task-meta">
+                        Dự phòng khi hết lượt:{" "}
+                        {s.preferred_platforms
+                          .slice(1)
+                          .map((pl) => PLATFORM_META[pl].name)
+                          .join(" → ") || "các tài khoản còn lại"}
+                      </div>
+                    </div>
+                  );
+                })}
+              </section>
+              ) : (
               <section key={p.id} class="panel">
                 <div class="panel-header">
                   <div>
                     <h3 class="panel-title">{p.name}</h3>
                     <div class="task-meta">{p.description}</div>
                   </div>
-                  <button
-                    class="btn btn-sm btn-primary"
-                    onClick={() => {
-                      setSelectedPresetId(p.id);
-                      setTab("board");
-                    }}
-                  >
-                    Dùng quy trình này
-                  </button>
+                  <div class="row">
+                    <button
+                      class="btn btn-sm"
+                      onClick={() => setEditing(structuredClone(p))}
+                    >
+                      ✏️ Sửa
+                    </button>
+                    <button
+                      class="btn btn-sm btn-primary"
+                      onClick={() => {
+                        setSelectedPresetId(p.id);
+                        setTab("board");
+                      }}
+                    >
+                      Dùng quy trình này
+                    </button>
+                  </div>
                 </div>
                 <div class="row" style={{ gap: "10px" }}>
                   {p.steps.map((s, idx) => (
@@ -1325,12 +1498,16 @@ export function App() {
                             {PLATFORM_META[pl].name}
                           </span>
                         ))}
+                        {s.main_account_id && (
+                          <span class="chip">Tài khoản: {accountName(s.main_account_id)}</span>
+                        )}
                       </div>
                     </div>
                   ))}
                 </div>
               </section>
-            ))}
+              )
+            )}
           </>
         )}
       </main>

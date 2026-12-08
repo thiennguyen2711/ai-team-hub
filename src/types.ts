@@ -50,6 +50,7 @@ export interface StepTemplate {
   prompt_template: string;
   target_file: string | null;
   expects_download: boolean;
+  main_account_id?: string | null;
 }
 
 export interface WorkflowPreset {

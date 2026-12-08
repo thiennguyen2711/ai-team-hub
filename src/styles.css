@@ -110,6 +110,11 @@ body {
   gap: 16px;
 }
 
+/* Khung trong vùng cuộn giữ đủ chiều cao, không bị ép rồi tràn đè khung bên dưới */
+.main-area > * {
+  flex-shrink: 0;
+}
+
 .panel {
   background: var(--bg-panel);
   border: 1px solid var(--border);
