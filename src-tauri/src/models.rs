@@ -139,6 +139,12 @@ pub struct StepTemplate {
     /// Tài khoản được ưu tiên cho bước này; trống thì theo thứ tự ưu tiên chung
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_account_id: Option<String>,
+    /// Cho AI tự chạy lệnh trong thư mục dự án (dựng video...), chờ tối đa 30 phút
+    #[serde(default)]
+    pub allow_commands: bool,
+    /// Bước tải file: gom mọi file tải về tới khi người dùng bấm Hoàn tất
+    #[serde(default)]
+    pub collect_downloads: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +238,10 @@ pub struct TaskNode {
     pub depends_on: Vec<String>,
     pub target_file: Option<String>,
     pub expects_download: bool,
+    #[serde(default)]
+    pub allow_commands: bool,
+    #[serde(default)]
+    pub collect_downloads: bool,
     pub status: TaskStatus,
     pub assigned_account_id: Option<String>,
     pub assigned_account_label: Option<String>,
@@ -372,6 +382,8 @@ mod tests {
                     target_file: None,
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 })
                 .collect(),
         }

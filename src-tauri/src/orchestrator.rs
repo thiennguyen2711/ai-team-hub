@@ -114,22 +114,38 @@ impl HubEngine {
         }
 
         let active_watch = {
-            let mut map = match self.active_web_watches.lock() {
+            let map = match self.active_web_watches.lock() {
                 Ok(m) => m,
                 Err(_) => return,
             };
             let created = std::fs::metadata(path).and_then(|m| m.created()).ok();
-            let oldest = map
-                .iter()
-                .filter(|(_, w)| created.map_or(true, |c| c + Duration::from_secs(2) >= w.since))
-                .min_by_key(|(_, w)| w.since)
-                .map(|(k, _)| k.clone());
-            oldest.and_then(|k| map.remove(&k))
+            map.values()
+                .filter(|w| created.map_or(true, |c| c + Duration::from_secs(2) >= w.since))
+                .min_by_key(|w| w.since)
+                .cloned()
         };
 
         let Some(watch) = active_watch else {
             return;
         };
+        let collect = self
+            .db
+            .get_run(&watch.run_id)
+            .ok()
+            .flatten()
+            .and_then(|run| run.tasks.into_iter().find(|t| t.id == watch.task_id))
+            .is_some_and(|t| t.collect_downloads);
+        // Bước thường: nhận đúng 1 file rồi xong; ai nhận trước thì bước đó thuộc về người đó
+        if !collect {
+            let claimed = self
+                .active_web_watches
+                .lock()
+                .map(|mut map| map.remove(&watch.task_id).is_some())
+                .unwrap_or(false);
+            if !claimed {
+                return;
+            }
+        }
 
         let orig_name = path
             .file_name()
@@ -142,6 +158,10 @@ impl HubEngine {
 
         if std::fs::copy(path, &dest_path).is_ok() {
             let rel_saved = format!("media/{dest_name}");
+            if collect {
+                self.add_collected_file(app, &watch, rel_saved, &dest_path);
+                return;
+            }
             let _ = self.complete_web_step_internal(
                 app,
                 &watch.run_id,
@@ -151,6 +171,33 @@ impl HubEngine {
                 true,
             );
         }
+    }
+
+    /// Gom thêm 1 file vào bước đang chờ; bước chỉ xong khi người dùng bấm Hoàn tất.
+    fn add_collected_file(
+        &self,
+        app: &AppHandle,
+        watch: &PendingWebWatch,
+        rel: String,
+        abs: &Path,
+    ) {
+        let Ok(Some(run)) = self.db.get_run(&watch.run_id) else {
+            return;
+        };
+        let Some(mut task) = run.tasks.into_iter().find(|t| t.id == watch.task_id) else {
+            return;
+        };
+        let abs = abs.to_string_lossy().to_string();
+        if task.status != TaskStatus::WaitingWeb || task.output_files.contains(&abs) {
+            return;
+        }
+        task.output_files.push(abs);
+        task.handoff
+            .get_or_insert_with(HandoffPacket::default)
+            .artifacts
+            .push(rel);
+        let _ = self.db.update_task(&task);
+        let _ = app.emit("hub-state-changed", &task.run_id);
     }
 
     pub fn launch_run(
@@ -422,7 +469,13 @@ impl HubEngine {
                     self.active_cli_workers.fetch_add(1, Ordering::SeqCst);
                     let cancelled = self.wait_until_cancelled(task.run_id.clone());
                     let res =
-                        execute_cli_task(&chosen, workspace_dir, &task.prompt_payload, cancelled)
+                        execute_cli_task(
+                        &chosen,
+                        workspace_dir,
+                        &task.prompt_payload,
+                        task.allow_commands,
+                        cancelled,
+                    )
                             .await;
                     self.active_cli_workers.fetch_sub(1, Ordering::SeqCst);
 
@@ -720,6 +773,16 @@ impl HubEngine {
         if !has_text {
             pkt.summary = match &captured_rel_file {
                 Some(file) => format!("Đã tải về file {file}"),
+                None if !task.output_files.is_empty() => format!(
+                    "Đã gom {} file tải về: {}",
+                    task.output_files.len(),
+                    pkt.artifacts
+                        .iter()
+                        .filter(|a| a.starts_with("media/"))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 None => "Người dùng xác nhận đã làm xong trên Web".into(),
             };
         }

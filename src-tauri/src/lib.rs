@@ -137,6 +137,11 @@ fn save_custom_preset(state: State<'_, AppState>, preset: WorkflowPreset) -> Res
 }
 
 #[tauri::command]
+fn delete_preset(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_preset(&id)
+}
+
+#[tauri::command]
 fn get_default_workspace() -> Result<String, String> {
     let base = dirs::document_dir()
         .or_else(dirs::home_dir)
@@ -390,6 +395,7 @@ pub fn run() {
             detect_clis,
             get_presets,
             save_custom_preset,
+            delete_preset,
             get_default_workspace,
             start_workflow,
             get_schedules,

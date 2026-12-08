@@ -193,6 +193,8 @@ mod tests {
             depends_on: deps.iter().map(|d| d.to_string()).collect(),
             target_file: None,
             expects_download,
+            allow_commands: false,
+            collect_downloads: false,
             status: TaskStatus::Done,
             assigned_account_id: None,
             assigned_account_label: None,

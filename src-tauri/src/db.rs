@@ -73,6 +73,8 @@ impl HubDb {
                  output_files_json TEXT NOT NULL,
                  error_note TEXT,
                  updated_at TEXT NOT NULL,
+                 allow_commands INTEGER NOT NULL DEFAULT 0,
+                 collect_downloads INTEGER NOT NULL DEFAULT 0,
                  FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE
              );
              CREATE TABLE IF NOT EXISTS failover_events (
@@ -97,6 +99,13 @@ impl HubDb {
              );",
         )
         .map_err(|e| e.to_string())?;
+        // Cột thêm sau cho dữ liệu cũ: đã có thì bỏ qua lỗi
+        for col in ["allow_commands", "collect_downloads"] {
+            let _ = conn.execute(
+                &format!("ALTER TABLE tasks ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"),
+                [],
+            );
+        }
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -193,13 +202,21 @@ impl HubDb {
             }
         }
 
-        let preset_count: i64 = {
+        // Chỉ tạo quy trình mẫu lần đầu: người dùng xóa hết thì không tự hiện lại
+        let (preset_count, seeded): (i64, i64) = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.query_row("SELECT COUNT(*) FROM presets", [], |r| r.get(0))
-                .map_err(|e| e.to_string())?
+            let count = conn
+                .query_row("SELECT COUNT(*) FROM presets", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let seeded = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            conn.execute_batch("PRAGMA user_version = 1")
+                .map_err(|e| e.to_string())?;
+            (count, seeded)
         };
 
-        if preset_count == 0 {
+        if preset_count == 0 && seeded == 0 {
             for preset in default_presets() {
                 self.save_preset(&preset)?;
             }
@@ -360,6 +377,15 @@ impl HubDb {
         Ok(())
     }
 
+    pub fn delete_preset(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM presets WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM schedules WHERE preset_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn list_presets(&self) -> Result<Vec<WorkflowPreset>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -420,8 +446,8 @@ impl HubDb {
             let dep_json = serde_json::to_string(&step.depends_on).map_err(|e| e.to_string())?;
 
             tx.execute(
-                "INSERT INTO tasks (id, run_id, ord, step_key, title, role_name, preferred_platforms_json, depends_on_json, target_file, expects_download, status, prompt_payload, output_files_json, updated_at, assigned_account_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, '[]', ?12, ?13)",
+                "INSERT INTO tasks (id, run_id, ord, step_key, title, role_name, preferred_platforms_json, depends_on_json, target_file, expects_download, status, prompt_payload, output_files_json, updated_at, assigned_account_id, allow_commands, collect_downloads)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, '[]', ?12, ?13, ?14, ?15)",
                 params![
                     task_id,
                     run_id,
@@ -436,6 +462,8 @@ impl HubDb {
                     prompt,
                     now,
                     step.main_account_id, // tài khoản chính của bước, lúc chưa chạy
+                    step.allow_commands as i32,
+                    step.collect_downloads as i32,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -450,6 +478,8 @@ impl HubDb {
                 depends_on: step.depends_on.clone(),
                 target_file: step.target_file.clone(),
                 expects_download: step.expects_download,
+                allow_commands: step.allow_commands,
+                collect_downloads: step.collect_downloads,
                 status: TaskStatus::Pending,
                 assigned_account_id: step.main_account_id.clone(),
                 assigned_account_label: None,
@@ -546,7 +576,8 @@ impl HubDb {
             .prepare(
                 "SELECT id, run_id, step_key, title, role_name, preferred_platforms_json, depends_on_json,
                  target_file, expects_download, status, assigned_account_id, assigned_account_label,
-                 assigned_mode, prompt_payload, handoff_json, output_files_json, error_note, updated_at
+                 assigned_mode, prompt_payload, handoff_json, output_files_json, error_note, updated_at,
+                 allow_commands, collect_downloads
                  FROM tasks WHERE run_id = ?1 ORDER BY ord ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -569,6 +600,8 @@ impl HubDb {
                     depends_on: serde_json::from_str(&dep_s).unwrap_or_default(),
                     target_file: r.get(7)?,
                     expects_download: exp_i != 0,
+                    allow_commands: r.get::<_, i32>(18)? != 0,
+                    collect_downloads: r.get::<_, i32>(19)? != 0,
                     status: TaskStatus::from_str_lossy(&st_s),
                     assigned_account_id: r.get(10)?,
                     assigned_account_label: r.get(11)?,
@@ -771,6 +804,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("01-concept.md".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
                 StepTemplate {
                     step_key: "lyrics_style".into(),
@@ -782,6 +817,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("02-loi-bai-hat-va-style.md".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
                 StepTemplate {
                     step_key: "suno_audio".into(),
@@ -793,6 +830,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: None,
                     expects_download: true,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
                 StepTemplate {
                     step_key: "web_player".into(),
@@ -804,6 +843,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("index-music-player.html".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
             ],
         },
@@ -822,6 +863,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("01-kien-truc.md".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
                 StepTemplate {
                     step_key: "core_code".into(),
@@ -833,6 +876,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("02-ket-qua-code.md".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
                 StepTemplate {
                     step_key: "qa_audit".into(),
@@ -844,6 +889,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("03-bao-cao-kiem-thu.md".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
             ],
         },
@@ -862,6 +909,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("01-du-lieu-nghien-cuu.md".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
                 StepTemplate {
                     step_key: "counter_angle".into(),
@@ -873,6 +922,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("02-goc-nhin-phan-bien.md".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
                 StepTemplate {
                     step_key: "final_article".into(),
@@ -884,6 +935,8 @@ pub fn default_presets() -> Vec<WorkflowPreset> {
                     target_file: Some("03-tai-lieu-hoan-chinh.md".into()),
                     expects_download: false,
                     main_account_id: None,
+                    allow_commands: false,
+                    collect_downloads: false,
                 },
             ],
         },

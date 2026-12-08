@@ -162,6 +162,7 @@ pub async fn execute_cli_task(
     account: &AccountProfile,
     workspace_dir: &Path,
     full_prompt: &str,
+    allow_commands: bool,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<HandoffPacket, String> {
     std::fs::create_dir_all(&account.profile_dir).map_err(|e| e.to_string())?;
@@ -187,6 +188,13 @@ pub async fn execute_cli_task(
     } else {
         Command::new(&resolved)
     };
+
+    // Bước dựng video...: AI tự chạy lệnh không hỏi (chỉ Claude và Antigravity có cờ này)
+    let skip_permissions = allow_commands
+        && matches!(account.platform, PlatformKind::Claude | PlatformKind::Antigravity);
+    if skip_permissions {
+        cmd.arg("--dangerously-skip-permissions");
+    }
 
     // Prompt đi qua stdin: qua cmd.exe, tham số bị cắt ở dòng đầu và có thể bị chèn lệnh
     let use_stdin = match account.platform {
@@ -237,11 +245,12 @@ pub async fn execute_cli_task(
     let output_fut = child.wait_with_output();
     tokio::pin!(output_fut);
     tokio::pin!(cancelled);
+    let limit_secs: u64 = if allow_commands { 1800 } else { 240 };
     let finished = tokio::select! {
-        result = timeout(Duration::from_secs(240), &mut output_fut) => {
-            result.map_err(|_| "Timeout: Quá thời gian chờ 240 giây từ CLI")
+        result = timeout(Duration::from_secs(limit_secs), &mut output_fut) => {
+            result.map_err(|_| format!("Timeout: Quá thời gian chờ {limit_secs} giây từ CLI"))
         }
-        _ = &mut cancelled => Err("Phiên chạy đã bị dừng"),
+        _ = &mut cancelled => Err("Phiên chạy đã bị dừng".to_string()),
     };
     let output = match finished {
         Ok(result) => result.map_err(|e| format!("Không chạy được CLI `{cli_name}`: {e}"))?,
@@ -254,7 +263,7 @@ pub async fn execute_cli_task(
                 kill.creation_flags(CREATE_NO_WINDOW);
                 let _ = kill.status().await;
             }
-            return Err(reason.into());
+            return Err(reason);
         }
     };
 
