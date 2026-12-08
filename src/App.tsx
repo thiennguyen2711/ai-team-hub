@@ -270,8 +270,11 @@ export function App() {
         preferred_platforms: [step2Platform, "claude"],
         depends_on: ["step_plan"],
         prompt_template: "Thực thi chi tiết dựa trên kế hoạch cho: {{GOAL}}.",
-        target_file: step2Platform === "suno" ? null : "02-san-pham.md",
-        expects_download: step2Platform === "suno",
+        target_file:
+          step2Platform === "suno" || step2Platform === "muse"
+            ? null
+            : "02-san-pham.md",
+        expects_download: step2Platform === "suno" || step2Platform === "muse",
       },
       {
         step_key: "step_finish",

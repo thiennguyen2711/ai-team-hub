@@ -170,7 +170,7 @@ export const PLATFORM_META: Record<
     name: "Muse",
     color: "#c084fc",
     supportsCli: false,
-    defaultUrl: "https://www.meta.ai",
+    defaultUrl: "https://www.muse.ai",
   },
 };
 
