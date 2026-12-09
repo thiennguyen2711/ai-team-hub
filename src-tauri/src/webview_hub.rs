@@ -55,6 +55,70 @@ pub fn wake_isolated_webview(
     Ok(label)
 }
 
+/// Script tự dán lời nhắc vào ô chat rồi bấm Gửi. Chỉ chạy 1 lần cho mỗi bước (đánh dấu bằng __KEY__).
+const AUTO_SEND_JS: &str = r#"(function(){
+  var KEY = __KEY__, TEXT = __TEXT__;
+  if (window.__hubPasted === KEY) return;
+  var ed = document.querySelector('rich-textarea .ql-editor, #prompt-textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"], textarea');
+  if (!ed || !ed.getClientRects().length) return;
+  window.__hubPasted = KEY;
+  ed.focus();
+  var ok = false;
+  try { ok = document.execCommand('insertText', false, TEXT); } catch (e) {}
+  if (!ok || !String(ed.value || ed.innerText || '').trim()) {
+    if ('value' in ed) {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ed), 'value').set.call(ed, TEXT);
+    } else {
+      ed.innerText = TEXT;
+    }
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  var tries = 0;
+  (function send(){
+    var btn = Array.prototype.find.call(document.querySelectorAll('button'), function(b){
+      var l = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '');
+      return /send|gửi/i.test(l) && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+    });
+    if (btn) { btn.click(); return; }
+    if (++tries < 10) { setTimeout(send, 500); return; }
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+  })();
+})();"#;
+
+fn auto_send_script(key: &str, text: &str) -> String {
+    let enc = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    AUTO_SEND_JS
+        .replacen("__KEY__", &enc(key), 1)
+        .replacen("__TEXT__", &enc(text), 1)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn auto_send_script_escapes_text() {
+        let js = super::auto_send_script("t1", "Dòng \"1\"\n__KEY__ </script>");
+        assert!(js.contains(r#"var KEY = "t1", TEXT = "Dòng \"1\"\n__KEY__ </script>";"#));
+        assert!(!js.contains("__TEXT__"));
+    }
+}
+
+/// Tự dán lời nhắc của bước vào ngăn web và bấm Gửi. Thử mỗi 3 giây trong 2 phút
+/// (chờ trang tải xong hoặc người dùng đăng nhập); script tự bỏ qua nếu đã dán rồi.
+pub fn auto_send_prompt(app: &AppHandle, account_id: &str, key: &str, text: &str) {
+    let label = window_label_for_account(account_id);
+    let js = auto_send_script(key, text);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let Some(win) = app.get_webview_window(&label) else {
+                return;
+            };
+            let _ = win.eval(js.as_str());
+        }
+    });
+}
+
 /// Đưa 1 ngăn WebView về chế độ Ngủ Đông (Đóng hoàn toàn tiến trình trình duyệt để trả lại 100% RAM, giữ nguyên Cookie đã đăng nhập).
 pub fn hibernate_account_webview(app: &AppHandle, account_id: &str) -> bool {
     let label = window_label_for_account(account_id);

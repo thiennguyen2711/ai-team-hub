@@ -4,7 +4,7 @@ use crate::handoff::{compose_prompt, split_summary, write_handoff_file, write_jo
 use crate::models::{ConnectionMode, HandoffPacket, PlatformKind, TaskNode, TaskStatus};
 use crate::router::{classify_error_for_failover, select_candidate_accounts};
 use crate::sandbox::FileLeaseManager;
-use crate::webview_hub::{hibernate_account_webview, wake_isolated_webview};
+use crate::webview_hub::{auto_send_prompt, hibernate_account_webview, wake_isolated_webview};
 use chrono::Utc;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -513,9 +513,12 @@ impl HubEngine {
                     }
 
                     // Đánh thức đúng Ngăn WebView cô lập của tài khoản này!
-                    if let Err(e) = wake_isolated_webview(app, &chosen, Some(&task.title)) {
-                        task.error_note = Some(e);
-                        let _ = self.db.update_task(&task);
+                    match wake_isolated_webview(app, &chosen, Some(&task.title)) {
+                        Ok(_) => auto_send_prompt(app, &chosen.id, &task.id, &task.prompt_payload),
+                        Err(e) => {
+                            task.error_note = Some(e);
+                            let _ = self.db.update_task(&task);
+                        }
                     }
 
                     // Đăng ký theo dõi tự động bắt file tải xuống (ví dụ nhạc .mp3 từ Suno / Muse)
