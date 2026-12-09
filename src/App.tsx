@@ -106,8 +106,14 @@ export function App() {
     document.querySelector(".main-area")?.scrollTo(0, 0);
   }, [tab]);
 
+  // Mỗi quy trình nhớ thư mục làm việc đã dùng lần trước, tránh chạy nhầm thư mục mặc định
   useEffect(() => {
-    api.getDefaultWorkspace().then((dir) => setWorkspaceDir(dir));
+    const saved = localStorage.getItem(`ws:${selectedPresetId}`);
+    if (saved) setWorkspaceDir(saved);
+  }, [selectedPresetId]);
+
+  useEffect(() => {
+    api.getDefaultWorkspace().then((dir) => setWorkspaceDir((prev) => prev || dir));
     api.detectClis().then((list) => setClis(list));
     refreshAll();
 
@@ -148,6 +154,7 @@ export function App() {
         dryRun,
         simulateFailover: dryRun && simulateFailover,
       });
+      localStorage.setItem(`ws:${selectedPresetId}`, workspaceDir);
       setCurrentRun(run);
       setInspectedTask(null);
       showToast(
