@@ -187,6 +187,15 @@ pub fn collect_attachments(workspace_dir: &std::path::Path, upstream_text: &str)
             let Ok(abs) = crate::sandbox::resolve_jailed_path(workspace_dir, rel) else {
                 continue;
             };
+            // Chỉ gửi file mới làm trong 12 giờ qua: tránh đăng nhầm ảnh cũ khi bước trước không tạo được ảnh mới
+            let fresh = std::fs::metadata(&abs)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() < 12 * 3600);
+            if !fresh {
+                continue;
+            }
             let Ok(bytes) = std::fs::read(&abs) else {
                 continue;
             };

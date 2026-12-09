@@ -530,7 +530,13 @@ impl HubEngine {
                                 task.expects_download,
                                 collect_attachments(
                                     workspace_dir,
-                                    &format!("{}\n{}", upstream_handoff.main_content, upstream_handoff.summary),
+                                    // Lời nhắc của chính bước (mẫu quy trình) cũng được ghi DINH-KEM cố định
+                                    &format!(
+                                        "{}\n{}\n{}",
+                                        task.prompt_payload,
+                                        upstream_handoff.main_content,
+                                        upstream_handoff.summary
+                                    ),
                                 ),
                                 move |app: &AppHandle| {
                                     if finish_on_sent {
