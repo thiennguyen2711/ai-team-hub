@@ -4,7 +4,9 @@ use crate::handoff::{compose_prompt, split_summary, write_handoff_file, write_jo
 use crate::models::{ConnectionMode, HandoffPacket, PlatformKind, TaskNode, TaskStatus};
 use crate::router::{classify_error_for_failover, select_candidate_accounts};
 use crate::sandbox::FileLeaseManager;
-use crate::webview_hub::{auto_send_prompt, hibernate_account_webview, wake_isolated_webview};
+use crate::webview_hub::{
+    auto_send_prompt, collect_attachments, hibernate_account_webview, wake_isolated_webview,
+};
 use chrono::Utc;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -526,6 +528,10 @@ impl HubEngine {
                                 &task.id,
                                 &task.prompt_payload,
                                 task.expects_download,
+                                collect_attachments(
+                                    workspace_dir,
+                                    &format!("{}\n{}", upstream_handoff.main_content, upstream_handoff.summary),
+                                ),
                                 move |app: &AppHandle| {
                                     if finish_on_sent {
                                         let engine = app.state::<crate::AppState>().engine.clone();

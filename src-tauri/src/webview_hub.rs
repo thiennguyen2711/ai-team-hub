@@ -58,7 +58,7 @@ pub fn wake_isolated_webview(
 /// Script tự dán lời nhắc vào ô chat rồi bấm Gửi. Chỉ chạy 1 lần cho mỗi bước (đánh dấu bằng __KEY__).
 /// Gửi xong thì gắn `#hub-sent-<KEY>` vào URL để app biết; DL = true thì chờ ảnh/file mới hiện ra và tự bấm Tải xuống.
 const AUTO_SEND_JS: &str = r#"(function(){
-  var KEY = __KEY__, TEXT = __TEXT__, DL = __DL__;
+  var KEY = __KEY__, TEXT = __TEXT__, DL = __DL__, FILES = __FILES__;
   function mark(){
     if (location.hash !== '#hub-sent-' + KEY)
       history.replaceState(history.state, '', location.pathname + location.search + '#hub-sent-' + KEY);
@@ -80,36 +80,125 @@ const AUTO_SEND_JS: &str = r#"(function(){
     if (n < 120) setTimeout(function(){ waitDownload(n + 1); }, 3000);
   }
   function sent(){ window.__hubSent = KEY; mark(); if (DL) waitDownload(0); }
-  ed.focus();
-  var ok = false;
-  try { ok = document.execCommand('insertText', false, TEXT); } catch (e) {}
-  if (!ok || !String(ed.value || ed.innerText || '').trim()) {
-    if ('value' in ed) {
-      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ed), 'value').set.call(ed, TEXT);
-    } else {
-      ed.innerText = TEXT;
-    }
-    ed.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-  var tries = 0;
-  (function send(){
-    var btn = Array.prototype.find.call(document.querySelectorAll('button'), function(b){
-      var l = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '');
-      return /send|gửi/i.test(l) && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+  // Đính kèm file (ảnh) vào khung chat: ưu tiên ô chọn file của trang, không có thì giả lập dán
+  function attach(){
+    if (!FILES.length) return false;
+    var dt = new DataTransfer();
+    FILES.forEach(function(f){
+      var bin = atob(f.d), u = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      dt.items.add(new File([u], f.n, { type: f.t }));
     });
-    if (btn) { btn.click(); sent(); return; }
-    if (++tries < 10) { setTimeout(send, 500); return; }
-    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-    sent();
-  })();
+    var inp = Array.prototype.filter.call(document.querySelectorAll('input[type=file]'), function(x){
+      var a = x.getAttribute('accept') || '';
+      return !a || /image|\*/.test(a);
+    })[0];
+    if (inp) {
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }
+    return true;
+  }
+  var attached = attach();
+  setTimeout(function(){
+    ed.focus();
+    var ok = false;
+    try { ok = document.execCommand('insertText', false, TEXT); } catch (e) {}
+    if (!ok || !String(ed.value || ed.innerText || '').trim()) {
+      if ('value' in ed) {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ed), 'value').set.call(ed, TEXT);
+      } else {
+        ed.innerText = TEXT;
+      }
+      ed.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    var tries = 0, maxTries = attached ? 60 : 10;
+    (function send(){
+      var btn = Array.prototype.find.call(document.querySelectorAll('button'), function(b){
+        var l = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '');
+        return /send|gửi/i.test(l) && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+      });
+      if (btn) { btn.click(); sent(); return; }
+      if (++tries < maxTries) { setTimeout(send, 500); return; }
+      ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+      sent();
+    })();
+  }, attached ? 6000 : 0);
 })();"#;
 
-fn auto_send_script(key: &str, text: &str, auto_download: bool) -> String {
+/// File gửi kèm vào khung chat của ngăn web.
+pub struct WebAttachment {
+    pub name: String,
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// Lấy file cần đính kèm từ các dòng `DINH-KEM: duong/dan.jpg` trong kết quả bước trước.
+/// Chỉ nhận file ảnh nằm trong thư mục dự án, tối đa 15 MB mỗi file.
+pub fn collect_attachments(workspace_dir: &std::path::Path, upstream_text: &str) -> Vec<WebAttachment> {
+    let mut out: Vec<WebAttachment> = Vec::new();
+    const TAG: &str = "DINH-KEM:";
+    for line in upstream_text.lines() {
+        let Some(i) = line.find(TAG) else {
+            continue;
+        };
+        for raw in line[i + TAG.len()..].split(',') {
+            // Đường dẫn không có khoảng trắng; phần sau khoảng trắng đầu tiên là chữ khác (vd " | [Bước sau]")
+            let raw = raw.trim().split_whitespace().next().unwrap_or("");
+            let rel = raw.trim_matches(|c| c == '`' || c == '"' || c == '\'' || c == '*');
+            let mime = match rel.rsplit('.').next().map(|e| e.to_lowercase()).as_deref() {
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("png") => "image/png",
+                Some("webp") => "image/webp",
+                Some("gif") => "image/gif",
+                _ => continue,
+            };
+            let Ok(abs) = crate::sandbox::resolve_jailed_path(workspace_dir, rel) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&abs) else {
+                continue;
+            };
+            let name = abs.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if bytes.is_empty() || bytes.len() > 15 * 1024 * 1024 || out.iter().any(|a| a.name == name) {
+                continue;
+            }
+            out.push(WebAttachment { name, mime, bytes });
+        }
+    }
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        s.push(T[(n >> 18 & 63) as usize] as char);
+        s.push(T[(n >> 12 & 63) as usize] as char);
+        s.push(if c.len() > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' });
+        s.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    s
+}
+
+fn auto_send_script(key: &str, text: &str, auto_download: bool, files: &[WebAttachment]) -> String {
     let enc = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let files_json = serde_json::Value::Array(
+        files
+            .iter()
+            .map(|f| serde_json::json!({ "n": f.name, "t": f.mime, "d": base64(&f.bytes) }))
+            .collect(),
+    )
+    .to_string();
     AUTO_SEND_JS
         // Thay TEXT sau cùng: nội dung người dùng có thể chứa chữ giống placeholder
         .replacen("__KEY__", &enc(key), 1)
         .replacen("__DL__", if auto_download { "true" } else { "false" }, 1)
+        .replacen("__FILES__", &files_json, 1)
         .replacen("__TEXT__", &enc(text), 1)
 }
 
@@ -117,9 +206,33 @@ fn auto_send_script(key: &str, text: &str, auto_download: bool) -> String {
 mod tests {
     #[test]
     fn auto_send_script_escapes_text() {
-        let js = super::auto_send_script("t1", "Dòng \"1\"\n__KEY__ __DL__ </script>", true);
-        assert!(js.contains(r#"var KEY = "t1", TEXT = "Dòng \"1\"\n__KEY__ __DL__ </script>", DL = true;"#));
+        let files = [super::WebAttachment { name: "a.png".into(), mime: "image/png", bytes: b"Ma".to_vec() }];
+        let js = super::auto_send_script("t1", "Dòng \"1\"\n__KEY__ __FILES__ </script>", true, &files);
+        assert!(js.contains(r#"var KEY = "t1", TEXT = "Dòng \"1\"\n__KEY__ __FILES__ </script>", DL = true, FILES = [{"#));
+        assert!(js.contains(r#""d":"TWE=""#) && js.contains(r#""n":"a.png""#));
         assert!(!js.contains("__TEXT__"));
+    }
+
+    #[test]
+    fn base64_matches_rfc4648() {
+        assert_eq!(super::base64(b""), "");
+        assert_eq!(super::base64(b"M"), "TQ==");
+        assert_eq!(super::base64(b"Ma"), "TWE=");
+        assert_eq!(super::base64(b"Man"), "TWFu");
+        assert_eq!(super::base64(&[255, 254, 253, 0]), "//79AA==");
+    }
+
+    #[test]
+    fn collect_attachments_reads_only_marked_images_inside_workspace() {
+        let ws = std::env::temp_dir().join(format!("hub_att_{}", std::process::id()));
+        std::fs::create_dir_all(ws.join("gui-muse")).unwrap();
+        std::fs::write(ws.join("gui-muse/x.jpg"), b"jpg").unwrap();
+        std::fs::write(ws.join("note.txt"), b"txt").unwrap();
+        let text = "Báo cáo\nmedia/khong-dinh-kem.png\n- **DINH-KEM:** `gui-muse/x.jpg`, note.txt, ../ngoai.png\n[Bước 3] xong DINH-KEM: gui-muse/x.jpg | [Bước 4] ...";
+        let got = super::collect_attachments(&ws, text);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].name.as_str(), got[0].mime, got[0].bytes.as_slice()), ("x.jpg", "image/jpeg", &b"jpg"[..]));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
 
@@ -132,12 +245,13 @@ pub fn auto_send_prompt<F>(
     key: &str,
     text: &str,
     auto_download: bool,
+    files: Vec<WebAttachment>,
     on_sent: F,
 ) where
     F: FnOnce(&AppHandle) + Send + 'static,
 {
     let label = window_label_for_account(account_id);
-    let js = auto_send_script(key, text, auto_download);
+    let js = auto_send_script(key, text, auto_download, &files);
     let marker = format!("hub-sent-{key}");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
