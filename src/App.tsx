@@ -43,7 +43,8 @@ export function App() {
   const [simulateFailover, setSimulateFailover] = useState<boolean>(false);
   const [webNotes, setWebNotes] = useState<Record<string, string>>({});
   const [schedules, setSchedules] = useState<Schedule[]>([]);
-  const [scheduleKind, setScheduleKind] = useState<"once" | "hour" | "day">("once");
+  const [scheduleKind, setScheduleKind] = useState<"once" | "hour" | "day" | "times">("once");
+  const [scheduleTimes, setScheduleTimes] = useState<string[]>(["09:00", "19:00"]);
   const [scheduleAt, setScheduleAt] = useState<string>("");
   const [scheduleEvery, setScheduleEvery] = useState<number>(1);
   const [scheduleRuns, setScheduleRuns] = useState<number>(3);
@@ -167,7 +168,37 @@ export function App() {
     }
   };
 
+  // Mỗi ngày chạy vào các giờ cố định: mỗi giờ là 1 lịch riêng lặp 24h, chạy trong scheduleRuns ngày.
+  const handleAddDailyTimes = async () => {
+    const times = scheduleTimes.filter((t) => /^\d{2}:\d{2}$/.test(t));
+    if (!times.length || new Set(times).size !== times.length) {
+      showToast("Nhập đủ giờ cho từng lần chạy, không trùng nhau");
+      return;
+    }
+    const startDay = scheduleAt ? scheduleAt.slice(0, 10) : "";
+    try {
+      for (const t of times) {
+        const first = new Date(`${startDay || new Date().toLocaleDateString("sv")}T${t}`);
+        if (first.getTime() <= Date.now()) first.setDate(first.getDate() + 1);
+        await api.addSchedule({
+          goal,
+          workspace_dir: workspaceDir,
+          preset_id: selectedPresetId,
+          dry_run: dryRun,
+          next_run_at: Math.floor(first.getTime() / 1000),
+          every_seconds: 86400,
+          runs_left: scheduleRuns,
+        });
+      }
+      await refreshAll();
+      showToast(`Đã hẹn ${times.length} lần/ngày lúc ${times.join(", ")}. Nhớ để máy bật và phần mềm mở.`);
+    } catch (e) {
+      showToast(`Lỗi: ${String(e)}`);
+    }
+  };
+
   const handleAddSchedule = async () => {
+    if (scheduleKind === "times") return handleAddDailyTimes();
     const at = Math.floor(new Date(scheduleAt).getTime() / 1000);
     if (!at) {
       showToast("Chọn ngày giờ chạy lần đầu");
@@ -579,22 +610,80 @@ export function App() {
                         | "once"
                         | "hour"
                         | "day"
+                        | "times"
                     )
                   }
                 >
                   <option value="once">Đặt trước ngày giờ (1 lần)</option>
                   <option value="hour">Định kỳ theo giờ</option>
                   <option value="day">Định kỳ theo ngày</option>
+                  <option value="times">Mỗi ngày vào các giờ cố định</option>
                 </select>
-                <span>Bắt đầu</span>
-                <input
-                  type="datetime-local"
-                  value={scheduleAt}
-                  onInput={(e) =>
-                    setScheduleAt((e.target as HTMLInputElement).value)
-                  }
-                />
-                {scheduleKind !== "once" && (
+                {scheduleKind === "times" ? (
+                  <>
+                    <span>Từ ngày</span>
+                    <input
+                      type="date"
+                      value={scheduleAt.slice(0, 10)}
+                      onInput={(e) =>
+                        setScheduleAt(`${(e.target as HTMLInputElement).value}T00:00`)
+                      }
+                    />
+                    <span>, mỗi ngày</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={12}
+                      style={{ width: "64px" }}
+                      aria-label="Số lần chạy mỗi ngày"
+                      value={scheduleTimes.length}
+                      onInput={(e) => {
+                        const n = Math.min(12, Math.max(1, Number((e.target as HTMLInputElement).value) || 1));
+                        setScheduleTimes((prev) =>
+                          Array.from({ length: n }, (_, i) => prev[i] ?? prev[prev.length - 1] ?? "09:00")
+                        );
+                      }}
+                    />
+                    <span>lần, lúc</span>
+                    {scheduleTimes.map((t, i) => (
+                      <input
+                        key={i}
+                        type="time"
+                        aria-label={`Giờ chạy lần ${i + 1}`}
+                        value={t}
+                        onInput={(e) => {
+                          const v = (e.target as HTMLInputElement).value;
+                          setScheduleTimes((prev) => prev.map((x, j) => (j === i ? v : x)));
+                        }}
+                      />
+                    ))}
+                    <span>, trong</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      style={{ width: "76px" }}
+                      aria-label="Số ngày"
+                      value={scheduleRuns}
+                      onInput={(e) =>
+                        setScheduleRuns(Number((e.target as HTMLInputElement).value) || 1)
+                      }
+                    />
+                    <span>ngày</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Bắt đầu</span>
+                    <input
+                      type="datetime-local"
+                      value={scheduleAt}
+                      onInput={(e) =>
+                        setScheduleAt((e.target as HTMLInputElement).value)
+                      }
+                    />
+                  </>
+                )}
+                {(scheduleKind === "hour" || scheduleKind === "day") && (
                   <>
                     <span>mỗi</span>
                     <input
