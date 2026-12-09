@@ -56,12 +56,30 @@ pub fn wake_isolated_webview(
 }
 
 /// Script tự dán lời nhắc vào ô chat rồi bấm Gửi. Chỉ chạy 1 lần cho mỗi bước (đánh dấu bằng __KEY__).
+/// Gửi xong thì gắn `#hub-sent-<KEY>` vào URL để app biết; DL = true thì chờ ảnh/file mới hiện ra và tự bấm Tải xuống.
 const AUTO_SEND_JS: &str = r#"(function(){
-  var KEY = __KEY__, TEXT = __TEXT__;
+  var KEY = __KEY__, TEXT = __TEXT__, DL = __DL__;
+  function mark(){
+    if (location.hash !== '#hub-sent-' + KEY)
+      history.replaceState(history.state, '', location.pathname + location.search + '#hub-sent-' + KEY);
+  }
+  if (window.__hubSent === KEY) { mark(); return; }
   if (window.__hubPasted === KEY) return;
   var ed = document.querySelector('rich-textarea .ql-editor, #prompt-textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"], textarea');
   if (!ed || !ed.getClientRects().length) return;
   window.__hubPasted = KEY;
+  function dlButtons(){
+    return Array.prototype.filter.call(document.querySelectorAll('button, a[download]'), function(b){
+      return /download|tải.*xuống|tải về/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('mattooltip') || ''));
+    });
+  }
+  var before = DL ? dlButtons() : [];
+  function waitDownload(n){
+    var btn = dlButtons().filter(function(b){ return before.indexOf(b) < 0; })[0];
+    if (btn) { btn.click(); return; }
+    if (n < 120) setTimeout(function(){ waitDownload(n + 1); }, 3000);
+  }
+  function sent(){ window.__hubSent = KEY; mark(); if (DL) waitDownload(0); }
   ed.focus();
   var ok = false;
   try { ok = document.execCommand('insertText', false, TEXT); } catch (e) {}
@@ -79,16 +97,19 @@ const AUTO_SEND_JS: &str = r#"(function(){
       var l = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '');
       return /send|gửi/i.test(l) && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
     });
-    if (btn) { btn.click(); return; }
+    if (btn) { btn.click(); sent(); return; }
     if (++tries < 10) { setTimeout(send, 500); return; }
     ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+    sent();
   })();
 })();"#;
 
-fn auto_send_script(key: &str, text: &str) -> String {
+fn auto_send_script(key: &str, text: &str, auto_download: bool) -> String {
     let enc = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
     AUTO_SEND_JS
+        // Thay TEXT sau cùng: nội dung người dùng có thể chứa chữ giống placeholder
         .replacen("__KEY__", &enc(key), 1)
+        .replacen("__DL__", if auto_download { "true" } else { "false" }, 1)
         .replacen("__TEXT__", &enc(text), 1)
 }
 
@@ -96,24 +117,39 @@ fn auto_send_script(key: &str, text: &str) -> String {
 mod tests {
     #[test]
     fn auto_send_script_escapes_text() {
-        let js = super::auto_send_script("t1", "Dòng \"1\"\n__KEY__ </script>");
-        assert!(js.contains(r#"var KEY = "t1", TEXT = "Dòng \"1\"\n__KEY__ </script>";"#));
+        let js = super::auto_send_script("t1", "Dòng \"1\"\n__KEY__ __DL__ </script>", true);
+        assert!(js.contains(r#"var KEY = "t1", TEXT = "Dòng \"1\"\n__KEY__ __DL__ </script>", DL = true;"#));
         assert!(!js.contains("__TEXT__"));
     }
 }
 
-/// Tự dán lời nhắc của bước vào ngăn web và bấm Gửi. Thử mỗi 3 giây trong 2 phút
-/// (chờ trang tải xong hoặc người dùng đăng nhập); script tự bỏ qua nếu đã dán rồi.
-pub fn auto_send_prompt(app: &AppHandle, account_id: &str, key: &str, text: &str) {
+/// Tự dán lời nhắc của bước vào ngăn web và bấm Gửi. Thử mỗi 3 giây trong 10 phút
+/// (chờ trang tải xong hoặc người dùng đăng nhập lần đầu); script tự bỏ qua nếu đã dán rồi.
+/// Khi URL có dấu `#hub-sent-<key>` (đã gửi) thì gọi `on_sent` một lần rồi dừng.
+pub fn auto_send_prompt<F>(
+    app: &AppHandle,
+    account_id: &str,
+    key: &str,
+    text: &str,
+    auto_download: bool,
+    on_sent: F,
+) where
+    F: FnOnce(&AppHandle) + Send + 'static,
+{
     let label = window_label_for_account(account_id);
-    let js = auto_send_script(key, text);
+    let js = auto_send_script(key, text, auto_download);
+    let marker = format!("hub-sent-{key}");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        for _ in 0..40 {
+        for _ in 0..200 {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let Some(win) = app.get_webview_window(&label) else {
                 return;
             };
+            if win.url().map(|u| u.as_str().contains(&marker)).unwrap_or(false) {
+                on_sent(&app);
+                return;
+            }
             let _ = win.eval(js.as_str());
         }
     });

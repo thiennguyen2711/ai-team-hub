@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Notify, Semaphore};
 
 #[derive(Clone)]
@@ -515,7 +515,32 @@ impl HubEngine {
 
                     // Đánh thức đúng Ngăn WebView cô lập của tài khoản này!
                     match wake_isolated_webview(app, &chosen, Some(&task.title)) {
-                        Ok(_) => auto_send_prompt(app, &chosen.id, &task.id, &task.prompt_payload),
+                        Ok(_) => {
+                            // Bước web không chờ file, không cần dán kết quả (vd Muse đăng bài): gửi xong là xong
+                            let finish_on_sent = !task.expects_download && task.target_file.is_none();
+                            let (run_id, task_id) = (task.run_id.clone(), task.id.clone());
+                            let note = format!("Đã tự gửi lệnh cho {}.", chosen.label);
+                            auto_send_prompt(
+                                app,
+                                &chosen.id,
+                                &task.id,
+                                &task.prompt_payload,
+                                task.expects_download,
+                                move |app: &AppHandle| {
+                                    if finish_on_sent {
+                                        let engine = app.state::<crate::AppState>().engine.clone();
+                                        let _ = engine.complete_web_step_internal(
+                                            app,
+                                            &run_id,
+                                            &task_id,
+                                            Some(note),
+                                            None,
+                                            false,
+                                        );
+                                    }
+                                },
+                            );
+                        }
                         Err(e) => {
                             task.error_note = Some(e);
                             let _ = self.db.update_task(&task);
