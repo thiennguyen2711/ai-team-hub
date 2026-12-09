@@ -73,10 +73,38 @@ const AUTO_SEND_JS: &str = r#"(function(){
       return /download|tải.*xuống|tải về/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('mattooltip') || ''));
     });
   }
+  function genImages(){
+    return Array.prototype.filter.call(document.querySelectorAll('generated-image img, single-image img, img.image'), function(i){
+      return i.complete && i.naturalWidth >= 256;
+    });
+  }
   var before = DL ? dlButtons() : [];
-  function waitDownload(n){
+  var beforeImgs = DL ? genImages().map(function(i){ return i.src; }) : [];
+  // Ảnh mới vẽ đã có đủ độ phân giải trên trang: vẽ ra canvas rồi tự lưu file, không phụ thuộc nút "Tải xuống".
+  function saveImage(img){
+    try {
+      var c = document.createElement('canvas');
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      c.getContext('2d').drawImage(img, 0, 0);
+      c.toBlob(function(b){
+        if (!b) return clickButton();
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(b);
+        a.download = 'Gemini_Generated_Image_' + String(KEY).replace(/[^\w-]/g, '') + '.png';
+        document.body.appendChild(a); a.click();
+      }, 'image/png');
+    } catch (e) { clickButton(); }
+  }
+  function clickButton(){
     var btn = dlButtons().filter(function(b){ return before.indexOf(b) < 0; })[0];
-    if (btn) { btn.click(); return; }
+    if (btn) btn.click();
+    return !!btn;
+  }
+  function waitDownload(n){
+    var img = genImages().filter(function(i){ return beforeImgs.indexOf(i.src) < 0; }).pop(); // ảnh mới nhất ở cuối
+    // Chờ ảnh nét hẳn (>=1000px); quá 1 phút thì lấy ảnh đang có
+    if (img && (img.naturalWidth >= 1000 || n >= 20)) { setTimeout(function(){ saveImage(img); }, 3000); return; }
+    if (!img && n >= 20 && clickButton()) return;
     if (n < 120) setTimeout(function(){ waitDownload(n + 1); }, 3000);
   }
   function sent(){ window.__hubSent = KEY; mark(); if (DL) waitDownload(0); }
