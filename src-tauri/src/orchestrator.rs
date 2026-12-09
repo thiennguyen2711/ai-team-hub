@@ -104,7 +104,8 @@ impl HubEngine {
         }
         if !matches!(
             ext_lower.as_str(),
-            "mp3" | "wav" | "flac" | "m4a" | "ogg" | "mp4" | "zip"
+            "mp3" | "wav" | "flac" | "m4a" | "ogg" | "mp4" | "mov" | "webm" | "zip"
+                | "png" | "jpg" | "jpeg" | "webp" | "gif"
         ) {
             return;
         }
