@@ -138,18 +138,6 @@ impl HubEngine {
             .flatten()
             .and_then(|run| run.tasks.into_iter().find(|t| t.id == watch.task_id))
             .is_some_and(|t| t.collect_downloads);
-        // Bước thường: nhận đúng 1 file rồi xong; ai nhận trước thì bước đó thuộc về người đó
-        if !collect {
-            let claimed = self
-                .active_web_watches
-                .lock()
-                .map(|mut map| map.remove(&watch.task_id).is_some())
-                .unwrap_or(false);
-            if !claimed {
-                return;
-            }
-        }
-
         let orig_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -159,21 +147,33 @@ impl HubEngine {
         let dest_name = format!("{}_{}", watch.step_key, orig_name);
         let dest_path = media_dir.join(&dest_name);
 
-        if std::fs::copy(path, &dest_path).is_ok() {
-            let rel_saved = format!("media/{dest_name}");
-            if collect {
-                self.add_collected_file(app, &watch, rel_saved, &dest_path);
-                return;
-            }
-            let _ = self.complete_web_step_internal(
-                app,
-                &watch.run_id,
-                &watch.task_id,
-                None,
-                Some(rel_saved),
-                true,
-            );
+        // Chép trước, nhận bước sau: file vừa xuất hiện có thể còn bị chương trình khác khoá
+        // (đang ghi dở). Chép hỏng thì bước vẫn được canh tiếp, sự kiện ghi sau sẽ thử lại.
+        if !copy_when_ready(path, &dest_path) {
+            return;
         }
+        let rel_saved = format!("media/{dest_name}");
+        if collect {
+            self.add_collected_file(app, &watch, rel_saved, &dest_path);
+            return;
+        }
+        // Bước thường: nhận đúng 1 file rồi xong; ai nhận trước thì bước đó thuộc về người đó
+        let claimed = self
+            .active_web_watches
+            .lock()
+            .map(|mut map| map.remove(&watch.task_id).is_some())
+            .unwrap_or(false);
+        if !claimed {
+            return;
+        }
+        let _ = self.complete_web_step_internal(
+            app,
+            &watch.run_id,
+            &watch.task_id,
+            None,
+            Some(rel_saved),
+            true,
+        );
     }
 
     /// Gom thêm 1 file vào bước đang chờ; bước chỉ xong khi người dùng bấm Hoàn tất.
@@ -383,7 +383,8 @@ impl HubEngine {
                 &accounts,
                 now,
                 &tried_ids,
-                task.expects_download,
+                // Bước được chạy lệnh trên máy chỉ làm được bằng CLI: không lấy ngăn web làm phao
+                task.expects_download || task.allow_commands,
             );
 
             // tài khoản chính được chọn trước nếu đang dùng được, không thì theo thứ tự ưu tiên
@@ -888,7 +889,7 @@ impl HubEngine {
             &accounts,
             Utc::now().timestamp(),
             &HashSet::new(),
-            task.expects_download,
+            task.expects_download || task.allow_commands,
         );
 
         if let Some(next_acc) = next_candidates.first() {
@@ -948,4 +949,21 @@ fn build_compact_upstream_handoff(all_tasks: &[TaskNode], current: &TaskNode) ->
         main_content: contents.join("\n\n---\n\n"),
         artifacts,
     }
+}
+
+/// Chép file tải về khi nó đã ghi xong: dung lượng đứng yên giữa hai lần đo và bản chép đủ dung lượng.
+/// Thử vài lần (file vừa xuất hiện có thể còn bị trình duyệt / chương trình khác khoá).
+fn copy_when_ready(src: &Path, dest: &Path) -> bool {
+    for _ in 0..6 {
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let before = size(src);
+        std::thread::sleep(Duration::from_millis(400));
+        if before == 0 || size(src) != before {
+            continue;
+        }
+        if std::fs::copy(src, dest).map(|n| n == before).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
 }
