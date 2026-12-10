@@ -585,6 +585,16 @@ impl HubEngine {
         }
     }
 
+    /// Có bước nào (của phiên đang chạy) đang chờ trên ngăn web của tài khoản này không.
+    pub fn account_has_waiting_web_task(&self, account_id: &str) -> bool {
+        self.db.running_run_ids().unwrap_or_default().iter().any(|run_id| {
+            matches!(self.db.get_run(run_id), Ok(Some(run)) if run.tasks.iter().any(|t| {
+                t.status == TaskStatus::WaitingWeb
+                    && t.assigned_account_id.as_deref() == Some(account_id)
+            }))
+        })
+    }
+
     fn is_cancelled(&self, run_id: &str) -> bool {
         matches!(self.db.get_run(run_id), Ok(Some(run)) if run.status == "cancelled")
     }
@@ -835,9 +845,19 @@ impl HubEngine {
                 .push(ws_dir.join(&rel_media).to_string_lossy().to_string());
         }
 
+        // Ngủ đông sau vài giây, và chỉ khi không bước nào khác đang chờ trên cùng tài khoản:
+        // bước kế tiếp (vd. ảnh 2 của Muse) thường mở lại đúng cửa sổ này ngay sau khi bước này xong,
+        // đóng ngay lúc đó sẽ đóng nhầm cửa sổ của bước kế tiếp.
         if auto_hibernate {
-            if let Some(acc_id) = &task.assigned_account_id {
-                hibernate_account_webview(app, acc_id);
+            if let Some(acc_id) = task.assigned_account_id.clone() {
+                let app2 = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    let engine = app2.state::<crate::AppState>().engine.clone();
+                    if !engine.account_has_waiting_web_task(&acc_id) {
+                        hibernate_account_webview(&app2, &acc_id);
+                    }
+                });
             }
         }
 
