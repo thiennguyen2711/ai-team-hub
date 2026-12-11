@@ -67,6 +67,12 @@ const AUTO_SEND_JS: &str = r#"(function(){
   if (window.__hubPasted === KEY) return;
   var ed = document.querySelector('rich-textarea .ql-editor, #prompt-textarea, div[contenteditable="true"][role="textbox"], div[contenteditable="true"], textarea');
   if (!ed || !ed.getClientRects().length) return;
+  // Có file đính kèm: chờ trang tải hẳn và ô chat hiện đủ 8 giây (trang vừa mở thì ô chọn file chưa nhận file)
+  if (FILES.length) {
+    if (document.readyState !== 'complete') return;
+    if (!window.__hubSeenAt) window.__hubSeenAt = Date.now();
+    if (Date.now() - window.__hubSeenAt < 8000) return;
+  }
   window.__hubPasted = KEY;
   function dlButtons(){
     return Array.prototype.filter.call(document.querySelectorAll('button, a[download]'), function(b){
