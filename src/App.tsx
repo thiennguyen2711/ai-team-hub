@@ -107,11 +107,14 @@ export function App() {
     document.querySelector(".main-area")?.scrollTo(0, 0);
   }, [tab]);
 
-  // Mỗi quy trình nhớ thư mục làm việc đã dùng lần trước, tránh chạy nhầm thư mục mặc định
+  // Mỗi quy trình dùng thư mục của lịch hẹn giờ của nó (nơi có brief, khung ảnh...), không có lịch thì thư mục chạy lần trước
+  const hasSchedules = schedules.length > 0;
   useEffect(() => {
-    const saved = localStorage.getItem(`ws:${selectedPresetId}`);
+    const saved =
+      schedules.find((s) => s.preset_id === selectedPresetId)?.workspace_dir ||
+      localStorage.getItem(`ws:${selectedPresetId}`);
     if (saved) setWorkspaceDir(saved);
-  }, [selectedPresetId]);
+  }, [selectedPresetId, hasSchedules]);
 
   useEffect(() => {
     api.getDefaultWorkspace().then((dir) => setWorkspaceDir((prev) => prev || dir));
