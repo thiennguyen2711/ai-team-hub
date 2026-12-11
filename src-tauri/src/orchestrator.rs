@@ -6,6 +6,7 @@ use crate::router::{classify_error_for_failover, select_candidate_accounts};
 use crate::sandbox::FileLeaseManager;
 use crate::webview_hub::{
     auto_send_prompt, collect_attachments, hibernate_account_webview, wake_isolated_webview,
+    watch_reply,
 };
 use chrono::Utc;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -521,7 +522,10 @@ impl HubEngine {
                         Ok(_) => {
                             // Bước web không chờ file, không cần dán kết quả (vd Muse đăng bài): gửi xong là xong
                             let finish_on_sent = !task.expects_download && task.target_file.is_none();
+                            // Lời nhắc dặn trả lời có ===HET=== (vd Muse viết & đăng): chờ đọc câu trả lời rồi mới chấm xong/lỗi
+                            let wait_reply = task.prompt_payload.contains("===HET===");
                             let (run_id, task_id) = (task.run_id.clone(), task.id.clone());
+                            let (acc_id, prompt) = (chosen.id.clone(), task.prompt_payload.clone());
                             let note = format!("Đã tự gửi lệnh cho {}.", chosen.label);
                             auto_send_prompt(
                                 app,
@@ -540,7 +544,22 @@ impl HubEngine {
                                     ),
                                 ),
                                 move |app: &AppHandle| {
-                                    if finish_on_sent {
+                                    if finish_on_sent && wait_reply {
+                                        watch_reply(app, &acc_id, &task_id.clone(), &prompt, move |app, res| {
+                                            let engine = app.state::<crate::AppState>().engine.clone();
+                                            let _ = match res {
+                                                Ok(reply) => engine.complete_web_step_internal(
+                                                    app, &run_id, &task_id, Some(reply), None, false,
+                                                ),
+                                                Err(reply) => engine.fail_web_step_internal(
+                                                    app,
+                                                    &run_id,
+                                                    &task_id,
+                                                    format!("Trả lời: {}", reply.chars().take(600).collect::<String>()),
+                                                ),
+                                            };
+                                        });
+                                    } else if finish_on_sent {
                                         let engine = app.state::<crate::AppState>().engine.clone();
                                         let _ = engine.complete_web_step_internal(
                                             app,
@@ -865,6 +884,31 @@ impl HubEngine {
         task.status = TaskStatus::Done;
         self.db.update_task(&task)?;
 
+        self.scheduler_wakeup.notify_waiters();
+        let _ = app.emit("hub-state-changed", run_id);
+        Ok(())
+    }
+
+    /// Ngăn Web trả lời báo lỗi (vd Muse: CHROME CHUA KET NOI, THIEU ANH): đánh dấu bước lỗi để lượt chạy báo Lỗi.
+    pub fn fail_web_step_internal(
+        &self,
+        app: &AppHandle,
+        run_id: &str,
+        task_id: &str,
+        note: String,
+    ) -> Result<(), String> {
+        let Some(run) = self.db.get_run(run_id)? else {
+            return Err("Không tìm thấy phiên chạy".into());
+        };
+        let Some(mut task) = run.tasks.into_iter().find(|t| t.id == task_id) else {
+            return Err("Không tìm thấy công việc".into());
+        };
+        if run.status != "running" || task.status != TaskStatus::WaitingWeb {
+            return Err("Bước này không còn chờ kết quả".into());
+        }
+        task.status = TaskStatus::Failed;
+        task.error_note = Some(note);
+        self.db.update_task(&task)?;
         self.scheduler_wakeup.notify_waiters();
         let _ = app.emit("hub-state-changed", run_id);
         Ok(())

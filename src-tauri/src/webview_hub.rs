@@ -163,6 +163,65 @@ const AUTO_SEND_JS: &str = r#"(function(){
   }, attached ? 6000 : 0);
 })();"#;
 
+/// Đọc câu trả lời của trợ lý nằm sau đoạn cuối lời nhắc đã gửi. Chữ đứng yên 30 giây mới xếp loại:
+/// có ===HET=== là OK, có mã lỗi là ERR. Ghi kết quả vào `#hub-sent-<KEY>-reply-<OK|ERR>-<chữ>` để app đọc.
+const READ_REPLY_JS: &str = r#"(function(){
+  var KEY = __KEY__, TAIL = __TAIL__, M = '#hub-sent-' + KEY + '-reply-';
+  if (location.hash.indexOf(M) === 0) return;
+  // Chỉ so chữ cái và số: trang hiển thị có thể khác lời nhắc ở khoảng trắng, dấu câu
+  function norm(s){ var o = '', m = []; for (var i = 0; i < s.length; i++) { if (/[\p{L}\p{N}]/u.test(s[i])) { o += s[i].toLowerCase(); m.push(i); } } return [o, m]; }
+  var anchor = norm(TAIL)[0].slice(-80), body = document.body.innerText, nb = norm(body), k = nb[0].lastIndexOf(anchor);
+  if (!anchor || k < 0) return;
+  var reply = body.slice(nb[1][k + anchor.length - 1] + 1).replace(/^[\s.,:;!?)\]"'”»]+/, '').trim(); // bỏ dấu câu cuối lời nhắc
+  if (reply !== window.__hubReply) { window.__hubReply = reply; window.__hubReplyAt = Date.now(); return; }
+  if (Date.now() - window.__hubReplyAt < 30000) return;
+  var code = /===\s*HET\s*===/.test(reply) ? 'OK' : /CHROME CHUA KET NOI|THIEU ANH|CHUA DANG|KHONG DAT/.test(reply) ? 'ERR' : '';
+  if (code) history.replaceState(history.state, '', location.pathname + location.search + M + code + '-' + encodeURIComponent(reply.slice(0, 8000)));
+})();"#;
+
+fn reply_script(key: &str, prompt: &str) -> String {
+    let enc = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let tail: String = prompt.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
+    READ_REPLY_JS.replacen("__KEY__", &enc(key), 1).replacen("__TAIL__", &enc(&tail), 1)
+}
+
+/// `#hub-sent-<key>-reply-OK-<chữ>` -> Ok(chữ), `...-ERR-<chữ>` -> Err(chữ); chưa có thì None.
+fn parse_reply(fragment: &str, key: &str) -> Option<Result<String, String>> {
+    let rest = fragment.strip_prefix(&format!("hub-sent-{key}-reply-"))?;
+    let (code, enc) = rest.split_once('-')?;
+    let text = url::form_urlencoded::parse(format!("t={enc}").as_bytes()).next()?.1.into_owned();
+    Some(if code == "OK" { Ok(text) } else { Err(text) })
+}
+
+/// Sau khi gửi lời nhắc: chờ trợ lý trả lời xong (tối đa 30 phút) rồi gọi `on_reply` một lần.
+pub fn watch_reply<F>(app: &AppHandle, account_id: &str, key: &str, prompt: &str, on_reply: F)
+where
+    F: FnOnce(&AppHandle, Result<String, String>) + Send + 'static,
+{
+    let label = window_label_for_account(account_id);
+    let js = reply_script(key, prompt);
+    let key = key.to_string();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..360 {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let Some(win) = app.get_webview_window(&label) else {
+                break;
+            };
+            let frag = win.url().ok().and_then(|u| u.fragment().map(str::to_string)).unwrap_or_default();
+            if let Some(res) = parse_reply(&frag, &key) {
+                on_reply(&app, res);
+                return;
+            }
+            let _ = win.eval(js.as_str());
+        }
+        on_reply(
+            &app,
+            Err("Không đọc được câu trả lời trong 30 phút (ngăn web bị đóng hoặc chưa trả lời xong). Mở ngăn web xem tay.".into()),
+        );
+    });
+}
+
 /// File gửi kèm vào khung chat của ngăn web.
 pub struct WebAttachment {
     pub name: String,
@@ -254,6 +313,16 @@ mod tests {
         assert!(js.contains(r#"var KEY = "t1", TEXT = "Dòng \"1\"\n__KEY__ __FILES__ </script>", DL = true, FILES = [{"#));
         assert!(js.contains(r#""d":"TWE=""#) && js.contains(r#""n":"a.png""#));
         assert!(!js.contains("__TEXT__"));
+    }
+
+    #[test]
+    fn parse_reply_reads_code_and_text() {
+        let k = "task-1";
+        assert_eq!(super::parse_reply("hub-sent-task-1", k), None);
+        assert_eq!(super::parse_reply("hub-sent-task-1-reply-OK-DA%20DANG%0A%3D%3D%3DHET%3D%3D%3D%20%2B%26", k), Some(Ok("DA DANG\n===HET=== +&".into())));
+        assert_eq!(super::parse_reply("hub-sent-task-1-reply-ERR-CHROME%20CHUA%20KET%20NOI", k), Some(Err("CHROME CHUA KET NOI".into())));
+        assert_eq!(super::parse_reply("hub-sent-task-2-reply-OK-x", k), None);
+        assert!(super::reply_script(k, "Lời \"nhắc\"").contains(r#"KEY = "task-1", TAIL = "Lời \"nhắc\"""#));
     }
 
     #[test]
