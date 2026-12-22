@@ -270,6 +270,13 @@ fn get_latest_run(state: State<'_, AppState>) -> Result<Option<WorkflowRun>, Str
     state.db.latest_run()
 }
 
+/// Mọi phiên đang chạy, kể cả phiên cũ không còn hiện trên bảng.
+#[tauri::command]
+fn get_running_runs(state: State<'_, AppState>) -> Result<Vec<WorkflowRun>, String> {
+    let ids = state.db.running_run_ids()?;
+    Ok(ids.iter().filter_map(|id| state.db.get_run(id).ok().flatten()).collect())
+}
+
 #[tauri::command]
 fn get_run_by_id(state: State<'_, AppState>, run_id: String) -> Result<Option<WorkflowRun>, String> {
     state.db.get_run(&run_id)
@@ -403,6 +410,7 @@ pub fn run() {
             delete_schedule,
             get_latest_run,
             get_run_by_id,
+            get_running_runs,
             cancel_run,
             complete_web_step,
             switch_exhausted_web_account,

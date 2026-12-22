@@ -26,6 +26,8 @@ pub struct PendingWebWatch {
     pub account_id: String,
     pub workspace_dir: PathBuf,
     pub since: SystemTime,
+    /// Lời nhắc có dặn tên file (vd `anh-1.png`): bước chỉ nhận file mang tên đó
+    pub named: bool,
 }
 
 pub struct HubEngine {
@@ -39,6 +41,8 @@ pub struct HubEngine {
     _watcher_guard: Mutex<Option<RecommendedWatcher>>,
     /// Mỗi phiên chỉ được có 1 vòng lập lịch, tránh chạy trùng 1 bước
     active_drivers: Mutex<HashSet<String>>,
+    /// Giữ trong lúc kiểm tra và nhận ngăn web, để 2 phiên không cùng lúc chiếm 1 tài khoản
+    web_claim: Mutex<()>,
 }
 
 impl HubEngine {
@@ -53,6 +57,7 @@ impl HubEngine {
             active_web_watches: Arc::new(Mutex::new(HashMap::new())),
             _watcher_guard: Mutex::new(None),
             active_drivers: Mutex::new(HashSet::new()),
+            web_claim: Mutex::new(()),
         });
         engine
     }
@@ -123,10 +128,8 @@ impl HubEngine {
                 Err(_) => return,
             };
             let created = std::fs::metadata(path).and_then(|m| m.created()).ok();
-            map.values()
-                .filter(|w| created.map_or(true, |c| c + Duration::from_secs(2) >= w.since))
-                .min_by_key(|w| w.since)
-                .cloned()
+            let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or_default();
+            pick_watch(map.values(), stem, created).cloned()
         };
 
         let Some(watch) = active_watch else {
@@ -490,6 +493,13 @@ impl HubEngine {
 
                     match res {
                         Ok(pkt) => {
+                            if let Some(note) = stop_note(&pkt.main_content, workspace_dir) {
+                                task.status = TaskStatus::Failed;
+                                task.error_note = Some(note);
+                                let _ = self.db.update_task(&task);
+                                let _ = app.emit("hub-state-changed", &task.run_id);
+                                return;
+                            }
                             let rel_file = task.target_file.clone();
                             self.save_step_result(app, task, workspace_dir, rel_file, pkt)
                                 .await;
@@ -509,10 +519,28 @@ impl HubEngine {
                     }
                 }
                 ConnectionMode::WebIsolated => {
+                    let claim = self.web_claim.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(other) = web_account_busy(&self.db, &task.run_id, &chosen.id) {
+                        drop(claim);
+                        // Trả bước về hàng chờ, vòng lập lịch sẽ thử lại; không giữ chỗ chạy của bước khác
+                        let note = format!("Đang chờ phiên \"{other}\" dùng xong {}.", chosen.label);
+                        if let Some(mut waiting) = all_tasks.iter().find(|t| t.id == task.id).cloned() {
+                            if waiting.error_note.as_ref() != Some(&note) {
+                                waiting.error_note = Some(note);
+                                let _ = self.db.update_task(&waiting);
+                                let _ = app.emit("hub-state-changed", &task.run_id);
+                            }
+                        }
+                        // Vòng lập lịch gọi lại ngay khi hàm này trả về: phải nghỉ ở đây, không thì quay liên tục
+                        drop(_permit);
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        return;
+                    }
                     // Lưu sẵn dữ liệu bàn giao từ bước trước vào task.handoff để hiển thị Thanh Dán Nhanh 1 Chạm!
                     task.handoff = Some(upstream_handoff.clone());
                     task.status = TaskStatus::WaitingWeb;
                     let _ = self.db.update_task(&task);
+                    drop(claim);
                     if let Err(e) = write_handoff_file(workspace_dir, &task) {
                         eprintln!("{e}");
                     }
@@ -592,6 +620,7 @@ impl HubEngine {
                                     account_id: chosen.id.clone(),
                                     workspace_dir: workspace_dir.to_path_buf(),
                                     since: SystemTime::now(),
+                                    named: prompt_names_file(&task.prompt_payload, &task.step_key),
                                 },
                             );
                         }
@@ -665,7 +694,10 @@ impl HubEngine {
             for task in run.tasks {
                 if task.status == TaskStatus::WaitingWeb {
                     if let Some(acc_id) = &task.assigned_account_id {
-                        hibernate_account_webview(app, acc_id);
+                        // Phiên khác đang dùng chung ngăn web này thì để yên
+                        if !self.account_has_waiting_web_task(acc_id) {
+                            hibernate_account_webview(app, acc_id);
+                        }
                     }
                 }
             }
@@ -780,6 +812,7 @@ impl HubEngine {
                                 account_id: task.assigned_account_id.clone().unwrap_or_default(),
                                 workspace_dir: workspace_dir.clone(),
                                 since: SystemTime::now(),
+                                named: prompt_names_file(&task.prompt_payload, &task.step_key),
                             },
                         );
                     }
@@ -979,6 +1012,72 @@ impl HubEngine {
     }
 }
 
+/// Chữ thường, gạch dưới và khoảng trắng thành gạch nối: `anh_1` và `Anh-1` là một.
+fn norm_name(s: &str) -> String {
+    s.trim().to_lowercase().replace(['_', ' '], "-")
+}
+
+/// File tải về mang tên của bước: `anh-1`, `anh-1-2` (bản chép trùng tên), `anh-1 (1)`.
+fn name_matches(stem: &str, step_key: &str) -> bool {
+    let stem = norm_name(stem);
+    stem.strip_prefix(&norm_name(step_key)).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.strip_prefix('-').is_some_and(|n| {
+                let n = n.trim_start_matches('(').trim_end_matches(')');
+                !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+            })
+    })
+}
+
+/// Phần việc gốc của lời nhắc có dặn đặt tên file theo mã bước không (bỏ phần bàn giao phía sau).
+fn prompt_names_file(prompt: &str, step_key: &str) -> bool {
+    let own = prompt.split("--- DỮ LIỆU BÀN GIAO").next().unwrap_or_default();
+    let name = norm_name(step_key);
+    norm_name(own).contains(&format!("đặt-tên-{name}."))
+}
+
+/// Bước nhận file: trùng tên trước; không có thì bước chờ lâu nhất trong số bước không dặn tên.
+fn pick_watch<'a>(
+    watches: impl Iterator<Item = &'a PendingWebWatch>,
+    stem: &str,
+    created: Option<SystemTime>,
+) -> Option<&'a PendingWebWatch> {
+    watches
+        .filter(|w| created.map_or(true, |c| c + Duration::from_secs(2) >= w.since))
+        .map(|w| (!name_matches(stem, &w.step_key), w))
+        .filter(|(other_name, w)| !(*other_name && w.named))
+        .min_by_key(|(other_name, w)| (*other_name, w.since))
+        .map(|(_, w)| w)
+}
+
+/// Tên phiên KHÁC đang chờ trên ngăn web của tài khoản này.
+fn web_account_busy(db: &HubDb, run_id: &str, account_id: &str) -> Option<String> {
+    let ids = db.running_run_ids().unwrap_or_default();
+    ids.iter().filter(|id| *id != run_id).find_map(|id| {
+        let run = db.get_run(id).ok().flatten()?;
+        run.tasks
+            .iter()
+            .any(|t| {
+                t.status == TaskStatus::WaitingWeb
+                    && t.assigned_account_id.as_deref() == Some(account_id)
+            })
+            .then_some(run.preset_name)
+    })
+}
+
+/// AI trả lời bằng mã dừng ở dòng đầu: bước tính là lỗi để cả phiên dừng, không chạy tiếp các bước sau.
+fn stop_note(answer: &str, workspace_dir: &Path) -> Option<String> {
+    let first = answer.trim().lines().next()?;
+    match first.trim_matches(|c: char| !c.is_alphanumeric()) {
+        "SAI THU MUC" => Some(format!(
+            "SAI THU MUC: quy trình này không chạy được trong thư mục {}. Chọn đúng thư mục rồi giao việc lại.",
+            workspace_dir.display()
+        )),
+        "HET_TU_KHOA" => Some("HET_TU_KHOA: danh sách từ khoá đã hết hàng trống, không có bài để viết.".into()),
+        _ => None,
+    }
+}
+
 fn build_compact_upstream_handoff(all_tasks: &[TaskNode], current: &TaskNode) -> HandoffPacket {
     if current.depends_on.is_empty() {
         return HandoffPacket::default();
@@ -1030,4 +1129,83 @@ fn copy_when_ready(src: &Path, dest: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::WorkflowPreset;
+
+    fn watch(run: &str, key: &str, age_secs: u64, named: bool) -> PendingWebWatch {
+        PendingWebWatch {
+            run_id: run.into(),
+            task_id: format!("{run}-{key}"),
+            step_key: key.into(),
+            account_id: "muse".into(),
+            workspace_dir: PathBuf::new(),
+            since: SystemTime::now() - Duration::from_secs(age_secs),
+            named,
+        }
+    }
+
+    fn picked(ws: &[PendingWebWatch], stem: &str) -> Option<String> {
+        pick_watch(ws.iter(), stem, Some(SystemTime::now())).map(|w| w.task_id.clone())
+    }
+
+    #[test]
+    fn file_goes_to_the_step_it_is_named_after() {
+        // Lỗi ngày 22/12/2026: phiên treo từ hôm trước ở anh_1 giành thumbnail của phiên mới
+        let ws = [watch("cu", "anh_1", 86_400, true), watch("moi", "thumbnail", 40, true)];
+        assert_eq!(picked(&ws, "thumbnail-2").as_deref(), Some("moi-thumbnail"));
+        assert_eq!(picked(&ws, "anh-1 (1)").as_deref(), Some("cu-anh_1"));
+        assert_eq!(picked(&ws, "anh-chup-rieng"), None);
+        // Bước không dặn tên (nhạc Suno, ảnh Gemini) vẫn nhận file tên bất kỳ, lâu nhất trước
+        let ws = [watch("a", "suno_audio", 90, false), watch("b", "ve_hinh", 30, false), watch("c", "anh_1", 99, true)];
+        assert_eq!(picked(&ws, "bai hat").as_deref(), Some("a-suno_audio"));
+        // File có từ trước khi bước bắt đầu chờ thì không nhận
+        assert!(pick_watch(ws.iter(), "anh-1", Some(SystemTime::now() - Duration::from_secs(500))).is_none());
+    }
+
+    #[test]
+    fn name_rules() {
+        for ok in ["anh-1", "anh_1", "Anh-1-2", "anh-1 (3)"] {
+            assert!(name_matches(ok, "anh_1"), "{ok}");
+        }
+        for bad in ["anh-10", "anh-2", "anh-1-crm", "anh", "x-anh-1"] {
+            assert!(!name_matches(bad, "anh_1"), "{bad}");
+        }
+        assert!(prompt_names_file("tải lên Drive, đặt tên anh-1.png. Chỉ 1 file", "anh_1"));
+        assert!(!prompt_names_file("Vẽ một ảnh vuông", "ve_hinh"));
+        assert!(!prompt_names_file("Vẽ ảnh\n\n--- DỮ LIỆU BÀN GIAO\nđặt tên anh-1.png", "anh_1"));
+    }
+
+    #[test]
+    fn stop_codes_fail_the_step() {
+        let dir = Path::new("D:/x");
+        assert!(stop_note("SAI THU MUC", dir).is_some_and(|n| n.contains("D:/x")));
+        assert!(stop_note("**HET_TU_KHOA**\n", dir).is_some());
+        assert!(stop_note("THU MUC: bai/a\nnếu hết thì HET_TU_KHOA", dir).is_none());
+        assert!(stop_note("", dir).is_none());
+    }
+
+    #[test]
+    fn only_one_run_waits_on_a_web_account() {
+        let dir = std::env::temp_dir().join(format!("hub-busy-{}", uuid::Uuid::new_v4()));
+        let db = HubDb::open(dir.clone()).unwrap();
+        let preset: WorkflowPreset = db.list_presets().unwrap().remove(0);
+        let new_run = |goal: &str| db.create_run(goal, Path::new("D:/x"), &preset, false).unwrap();
+        let (a, b) = (new_run("a"), new_run("b"));
+        assert!(web_account_busy(&db, &b.id, "muse").is_none());
+        let mut t = a.tasks[0].clone();
+        t.status = TaskStatus::WaitingWeb;
+        t.assigned_account_id = Some("muse".into());
+        db.update_task(&t).unwrap();
+        db.update_run_status(&a.id, "running").unwrap();
+        assert_eq!(web_account_busy(&db, &b.id, "muse"), Some(a.preset_name.clone()));
+        assert!(web_account_busy(&db, &b.id, "gemini").is_none());
+        assert!(web_account_busy(&db, &a.id, "muse").is_none());
+        db.update_run_status(&a.id, "cancelled").unwrap();
+        assert!(web_account_busy(&db, &b.id, "muse").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
