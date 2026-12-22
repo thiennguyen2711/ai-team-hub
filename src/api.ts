@@ -107,6 +107,7 @@ export const api = {
   getLatestRun: () => callBackend<WorkflowRun | null>("get_latest_run"),
   getRunById: (runId: string) =>
     callBackend<WorkflowRun | null>("get_run_by_id", { runId }),
+  getRunningRuns: () => callBackend<WorkflowRun[]>("get_running_runs"),
   cancelRun: (runId: string) => callBackend<void>("cancel_run", { runId }),
   resumeRun: (runId: string) => callBackend<void>("resume_run", { runId }),
   shareHandoffFile: (runId: string, taskId: string, action: "copy" | "show") =>

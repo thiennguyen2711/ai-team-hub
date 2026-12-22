@@ -29,6 +29,7 @@ export function App() {
   const [presets, setPresets] = useState<WorkflowPreset[]>([]);
   const [clis, setClis] = useState<CliDetectionStatus[]>([]);
   const [currentRun, setCurrentRun] = useState<WorkflowRun | null>(null);
+  const [runningRuns, setRunningRuns] = useState<WorkflowRun[]>([]);
   const [failovers, setFailovers] = useState<FailoverEvent[]>([]);
   const [resources, setResources] = useState<ResourceSnapshot | null>(null);
 
@@ -76,14 +77,16 @@ export function App() {
 
   const refreshAll = async () => {
     try {
-      const [accs, prs, latest, evs, snap, schs] = await Promise.all([
+      const [accs, prs, latest, evs, snap, schs, running] = await Promise.all([
         api.getAccounts(),
         api.getPresets(),
         api.getLatestRun(),
         api.getFailoverEvents(),
         api.getResourceSnapshot(),
         api.getSchedules(),
+        api.getRunningRuns(),
       ]);
+      setRunningRuns(running);
       setSchedules(schs);
       setAccounts(accs);
       const sorted = [...prs].sort((a, b) =>
@@ -148,6 +151,8 @@ export function App() {
       window.clearInterval(timer);
     };
   }, []);
+
+  const otherRuns = runningRuns.filter((r) => r.id !== currentRun?.id);
 
   const handleStartWorkflow = async () => {
     try {
@@ -594,6 +599,34 @@ export function App() {
                 </div>
               </div>
             </section>
+
+            {otherRuns.length > 0 && (
+              <section class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">Phiên khác đang chạy ({otherRuns.length})</h2>
+                </div>
+                {otherRuns.map((r) => (
+                  <div class="row" key={r.id} style={{ justifyContent: "space-between" }}>
+                    <span>
+                      <b>{r.preset_name}</b> · bắt đầu {r.created_at} · đang ở:{" "}
+                      {r.tasks.find((t) => t.status === "running" || t.status === "waiting_web")
+                        ?.title ?? "chờ tới lượt"}
+                    </span>
+                    <button
+                      class="btn btn-danger"
+                      onClick={() =>
+                        api
+                          .cancelRun(r.id)
+                          .then(() => showToast("Đã dừng phiên"))
+                          .catch((e) => showToast(String(e)))
+                      }
+                    >
+                      Dừng phiên này
+                    </button>
+                  </div>
+                ))}
+              </section>
+            )}
 
             <section class="panel">
               <div class="panel-header">
